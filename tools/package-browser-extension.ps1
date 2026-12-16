@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $extensionDir = Join-Path $repoRoot "browser-extension"
 $outputDir = Join-Path $repoRoot "dist"
-$zipPath = Join-Path $outputDir "coter-cookie-bridge.zip"
+$zipPath = Join-Path $outputDir "robot-cookie-bridge.zip"
 
 if (-not (Test-Path $extensionDir)) {
  throw "Extension directory not found: $extensionDir"

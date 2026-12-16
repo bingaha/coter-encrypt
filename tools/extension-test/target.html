@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coter 插件测试目标页</title>
+  <style>
+    body { font-family: system-ui, "Microsoft YaHei", sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; line-height: 1.6; }
+    h1 { font-size: 20px; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #e5e7eb; padding: 8px 10px; text-align: left; vertical-align: top; }
+    th { width: 220px; background: #f9fafb; }
+    code { word-break: break-all; }
+    .ok { color: #15803d; font-weight: 600; }
+    .missing { color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <h1>测试目标页</h1>
+  <p class="hint">这个页面由扩展写入 Cookie / sessionStorage / localStorage 后打开。</p>
+
+  <table>
+    <tr>
+      <th>当前地址</th>
+      <td><code id="url"></code></td>
+    </tr>
+    <tr>
+      <th>Cookie <code>COTER_TEST</code></th>
+      <td><code id="cookie"></code></td>
+    </tr>
+    <tr>
+      <th>sessionStorage <code>COTER_TEST_SESSION</code></th>
+      <td><code id="session"></code></td>
+    </tr>
+    <tr>
+      <th>localStorage <code>COTER_TEST_LOCAL</code></th>
+      <td><code id="local"></code></td>
+    </tr>
+  </table>
+
+  <p id="summary"></p>
+  <p><a href="index.html">返回测试页</a></p>
+
+  <script>
+    function readCookie(name) {
+      const prefix = `${name}=`
+      const match = document.cookie.split('; ').find((item) => item.startsWith(prefix))
+      return match ? decodeURIComponent(match.slice(prefix.length)) : ''
+    }
+
+    function show(id, value, label) {
+      const el = document.getElementById(id)
+      if (value) {
+        el.textContent = value
+        el.className = 'ok'
+      } else {
+        el.textContent = `未读取到 ${label}`
+        el.className = 'missing'
+      }
+    }
+
+    const cookie = readCookie('COTER_TEST')
+    const session = sessionStorage.getItem('COTER_TEST_SESSION') || ''
+    const local = localStorage.getItem('COTER_TEST_LOCAL') || ''
+
+    document.getElementById('url').textContent = window.location.href
+    show('cookie', cookie, 'Cookie')
+    show('session', session, 'sessionStorage')
+    show('local', local, 'localStorage')
+
+    const allOk = Boolean(cookie && session && local)
+    const summary = document.getElementById('summary')
+    summary.textContent = allOk
+      ? '测试通过：Cookie、sessionStorage、localStorage 都已写入。'
+      : '测试未完全通过：请回到测试页查看扩展返回的错误信息。'
+    summary.className = allOk ? 'ok' : 'missing'
+  </script>
+</body>
+</html>

@@ -54,6 +54,9 @@ pub struct YunshengAuthConfig {
     pub cookie_files: Vec<CookieFileEntry>,
     #[serde(default)]
     pub open_browser_on_login: bool,
+    /// 登录成功后打开的目标浏览器；None 表示系统默认浏览器。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_browser_id: Option<String>,
 }
 
 impl Default for YunshengAuthConfig {
@@ -64,6 +67,7 @@ impl Default for YunshengAuthConfig {
             password: String::new(),
             cookie_files: default_cookie_files(),
             open_browser_on_login: false,
+            login_browser_id: None,
         }
     }
 }
@@ -146,6 +150,7 @@ pub fn save_yunsheng_auth_config(config: YunshengAuthConfig) -> Result<YunshengA
     if config.cookie_files.is_empty() {
         config.cookie_files = default_cookie_files();
     }
+    config.login_browser_id = normalize_login_browser_id(config.login_browser_id);
     save_yunsheng_auth_config_to_disk(&config)?;
     // 手动保存：按勾选写文件，不打开浏览器（与登录成功副作用规则一致中的「写文件」部分）
     if !config.cookies.is_empty() {
@@ -153,6 +158,12 @@ pub fn save_yunsheng_auth_config(config: YunshengAuthConfig) -> Result<YunshengA
         write_cookie_files(&plan.write_paths, &config.cookies)?;
     }
     Ok(config)
+}
+
+fn normalize_login_browser_id(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value != crate::local_browser::DEFAULT_BROWSER_ID)
 }
 
 fn normalize_cookie_files(entries: Vec<CookieFileEntry>) -> Vec<CookieFileEntry> {
@@ -385,6 +396,7 @@ pub fn is_auth_failure_error(err: &str) -> bool {
 pub struct LoginSideEffectPlan {
     pub write_paths: Vec<String>,
     pub open_browser: bool,
+    pub browser_id: Option<String>,
 }
 
 pub fn plan_login_side_effects(config: &YunshengAuthConfig) -> LoginSideEffectPlan {
@@ -396,6 +408,7 @@ pub fn plan_login_side_effects(config: &YunshengAuthConfig) -> LoginSideEffectPl
             .map(|e| e.path.trim().to_string())
             .collect(),
         open_browser: config.open_browser_on_login,
+        browser_id: normalize_login_browser_id(config.login_browser_id.clone()),
     }
 }
 
@@ -454,12 +467,14 @@ pub fn write_cookie_files(paths: &[String], cookies: &str) -> Result<(), String>
 async fn open_shebaorobot_with_cookies(
     app: &AppHandle,
     cookies: &str,
+    browser_id: Option<&str>,
 ) -> Result<browser_bridge::OpenWithCookiesResponse, String> {
     browser_bridge::open_browser_with_url_cookie_header(
         app.clone(),
         OpenUrlWithCookieHeaderRequest {
             target_url: SHEBAOROBOT_URL.to_string(),
             cookie_header: cookies.to_string(),
+            browser_id: browser_id.map(str::to_string),
         },
     )
     .await
@@ -485,7 +500,7 @@ async fn apply_login_side_effects(
         return Ok(());
     };
 
-    match open_shebaorobot_with_cookies(app, cookies).await {
+    match open_shebaorobot_with_cookies(app, cookies, plan.browser_id.as_deref()).await {
         Ok(_) => Ok(()),
         Err(err) if browser_error_is_fatal => Err(err),
         Err(_) => Ok(()),
@@ -963,12 +978,14 @@ mod tests {
                 },
             ],
             open_browser_on_login: true,
+            login_browser_id: Some("browser-a".into()),
         };
 
         let plan = plan_login_side_effects(&config);
         assert_eq!(plan.write_paths.len(), 1);
         assert!(plan.write_paths[0].ends_with("enabled.cookie"));
         assert!(plan.open_browser);
+        assert_eq!(plan.browser_id.as_deref(), Some("browser-a"));
 
         write_cookie_files(&plan.write_paths, "token_inner=abc; SESSION=s1").unwrap();
         let written = fs::read_to_string(&enabled).unwrap();
@@ -1005,6 +1022,7 @@ mod tests {
         assert!(config.account.is_empty());
         assert!(config.password.is_empty());
         assert!(!config.open_browser_on_login);
+        assert!(config.login_browser_id.is_none());
         // default cookie_files applied by serde default
         assert!(!config.cookie_files.is_empty());
         assert!(!config.cookie_files[0].enabled);
@@ -1022,6 +1040,17 @@ mod tests {
             password: "p".into(),
             ..YunshengAuthConfig::default()
         }));
+    }
+
+    #[test]
+    fn login_browser_id_normalizes_default_and_whitespace() {
+        assert!(normalize_login_browser_id(None).is_none());
+        assert!(normalize_login_browser_id(Some("  ".into())).is_none());
+        assert!(normalize_login_browser_id(Some("default".into())).is_none());
+        assert_eq!(
+            normalize_login_browser_id(Some(" browser-a ".into())).as_deref(),
+            Some("browser-a")
+        );
     }
 
     #[test]

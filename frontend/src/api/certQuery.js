@@ -16,6 +16,14 @@ export const queryCertInfo = (request) => {
  return invokeApi('query_cert_info', { request })
 }
 
+export const listCertQueryAreas = () => {
+ return invokeApi('list_cert_query_areas')
+}
+
+export const buildManualCertInsert = (request) => {
+ return invokeApi('build_manual_cert_insert', { request })
+}
+
 export const queryRobotTaskFeedbackData = (request) => {
  return invokeApi('query_robot_task_feedback_data', { request })
 }

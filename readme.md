@@ -215,15 +215,39 @@ target/release/bundle/nsis/CoterEncrypt_0.2.5_x64-setup.exe
 
 点击头部太阳/月亮图标切换亮色/暗色主题。
 
-### 6. 在线凭证查询与默认浏览器打开
+### 6. 在线凭证查询与选择浏览器打开
 
 1. 从首页进入「在线凭证查询」
 2. 确保首页数据库状态为「连接成功」，否则先配置 MySQL
-3. 安装本地插件 `browser-extension/`，将插件 ID 填入「浏览器插件」配置
+3. 安装本地插件 `browser-extension/`。插件 ID 已由 manifest 的 `key` 固定，无需再填写
 4. 输入主体名并选择办理类型后查询
-5. 结果含 `cert_info` 时可点「默认浏览器打开」
+5. 结果含 `cert_info` 时可点「选择浏览器打开」，在弹窗中选择「系统默认浏览器」或已配置的本地浏览器
 
-「默认浏览器打开」会按 `area_id + 办理类型` 查找本地网站地址映射，解析 Cookie 后经本地桥接页与浏览器插件写入 Cookie 并跳转目标站。插件仅支持 Chromium 系（Chrome / Edge）。
+「选择浏览器打开」会按 `area_id + 办理类型` 查找本地网站地址映射，解析 Cookie 后经本地桥接页与浏览器插件写入 Cookie（及映射中的 Storage 规则）并跳转目标站。选择本地浏览器时同样走该 Bridge 链路，只是把桥接页交给所选浏览器打开，因此需要在该浏览器的用户数据目录环境中安装并启用插件。默认记住上一次选择；端口占用或浏览器配置异常会给出明确提示。插件面向 Chromium 系浏览器；Chrome / Edge 已验证，360 等 Chromium 派生浏览器需实测。
+
+#### 本地浏览器配置
+
+在「设置 → 本地浏览器」中可维护多套独立浏览器配置，每套包含：
+
+| 配置项 | 示例 |
+|--------|------|
+| 浏览器名称 | 乌兰察布公积金 |
+| 浏览器可执行文件 | `/opt/google/chrome-for-testing-linux64-149/chrome` |
+| 调试端口 | `9222` |
+| 用户数据目录 | `~/.bfa/profiles/乌兰察布公积金` |
+
+支持新增、修改、删除和保存配置，填写调试端口时会提示端口占用情况。配置持久化保存在应用配置目录：
+
+```text
+%APPDATA%\coter\CoterEncrypt\config\local-browsers.json
+```
+
+同一个浏览器选择组件也被「设置 → 云生」复用：
+
+- 「选择浏览器打开」：把当前 Cookie 写入所选浏览器并打开 shebaorobot。
+- 「登录成功后打开浏览器」：可指定登录成功后的目标浏览器，登录成功后按所选目标浏览器桥接打开 shebaorobot。
+
+两个业务入口共用同一套浏览器配置、选择弹窗和「上一次选择」记忆。
 
 #### 本地插件安装
 
@@ -231,8 +255,32 @@ target/release/bundle/nsis/CoterEncrypt_0.2.5_x64-setup.exe
 
 1. 打开扩展管理页（Chrome: `chrome://extensions/`，Edge: `edge://extensions/`）
 2. 开启「开发者模式」→「加载已解压的扩展程序」→ 选择 `browser-extension/`
-3. 复制扩展 ID，保存到桌面应用「浏览器插件」配置
+3. 扩展 ID 固定为 `kiimpmmmlfdnlemajkknpbmhiaaijdjm`，桌面程序会自动使用，不需要复制粘贴
 4. 更新插件文件后需在扩展管理页点「重新加载」
+
+固定 ID 来自 `browser-extension/manifest.json` 的 `key` 字段。用于后续打包 CRX 的私钥保存在仓库根目录 `.keys/coter-cookie-bridge.pem`，该目录已在 `.gitignore` 中忽略，不会进入插件 zip；请单独备份，丢失后无法再生成同 ID 的 CRX。
+
+#### 网页端直接调用（不使用桌面程序）
+
+同一个插件也可以被浏览器里的网页直接调用，不需要本地 WebSocket：
+
+1. 在扩展详情页打开「扩展程序选项」，把网页来源加入“允许直接调用的网页来源”，例如 `https://admin.example.com`；`localhost` / `127.0.0.1` 默认允许
+2. 在网页中引入 `browser-extension/web-client.js`（或自行调用 `chrome.runtime.sendMessage`）
+3. 调用：
+
+```js
+const result = await CoterEncryptExtension.openWithCookies({
+  targetUrl: 'https://example.com/',
+  cookies: [{ name: 'SESSION', value: '...', domain: 'example.com' }],
+  storageItems: []
+})
+```
+
+网页端和桌面端最终都走同一个 background 写入逻辑：清理旧 Cookie → 写入新 Cookie → 新标签页打开目标站 → 必要时注入 sessionStorage/localStorage。
+
+网页端直调依赖 Chromium 的 `externally_connectable`；Chrome / Edge 可直接使用，360 等 Chromium 派生浏览器需实测。若某个浏览器不支持，仍可使用桌面程序的 WebSocket 方式。
+
+本地验证步骤见 [tools/extension-test/README.md](tools/extension-test/README.md)。
 
 打包 zip：
 
@@ -240,7 +288,7 @@ target/release/bundle/nsis/CoterEncrypt_0.2.5_x64-setup.exe
 powershell -ExecutionPolicy Bypass -File tools/package-browser-extension.ps1
 ```
 
-输出：`dist/coter-cookie-bridge.zip`（需解压后再加载）。
+输出：`dist/robot-cookie-bridge.zip`（需解压后再加载）。
 
 #### 网站地址映射
 

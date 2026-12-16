@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 
-/** @typedef {'database' | 'proxy' | 'browser' | 'yunsheng'} SettingsTab */
+/** @typedef {'database' | 'proxy' | 'localBrowser' | 'browser' | 'yunsheng'} SettingsTab */
 
 const settingsVisible = ref(false)
 /** @type {import('vue').Ref<SettingsTab>} */

@@ -60,8 +60,48 @@ struct ResolvedMysqlDatasourceConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CertQueryRequest {
+ #[serde(default)]
  pub main_name: String,
  pub business_type: String,
+ /// 地区编码（robot_template.area_id）。有值且主体名为空时，按“地区 + 办理类型”查询该地区全部单位。
+ #[serde(default)]
+ pub area_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CertQueryAreaOption {
+ pub area_id: String,
+ pub area_name: String,
+ pub area_code: String,
+ /// 该地区有效账号数（robot_website_account.login_key 去重）
+ pub account_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualCertRequest {
+ /// 目标账号编码（robot_website_account.login_key）
+ pub login_key: String,
+ /// 用户手动粘贴的 certInfo 明文 JSON
+ pub cert_info: String,
+ /// 办理项目，写入 assistant_cert.blxm
+ #[serde(default)]
+ pub blxm: Option<String>,
+ /// 地区编码（拼音），写入 assistant_cert.area_code
+ #[serde(default)]
+ pub area_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualCertResponse {
+ /// 可直接执行的 INSERT SQL（id 自增，不写入）
+ pub sql: String,
+ /// 写入 cert_info_enc 的密文（便于核对）
+ pub cipher_text: String,
+ /// 实际使用的凭证列：cert_info 或 cert_info_enc
+ pub cert_column: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +113,8 @@ pub struct CertQueryAccount {
  pub business_type: Option<String>,
  pub dwbh: Option<String>,
  pub area_id: Option<String>,
+ /// 纳税人识别号，生成 INSERT 时为方便核对一并返回
+ pub nsrsbh: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -184,27 +226,112 @@ pub async fn test_mysql_datasource(config: Option<MysqlDatasourceConfig>) -> Res
 pub async fn query_cert_info(request: CertQueryRequest) -> Result<CertQueryResponse, String> {
  let main_name = request.main_name.trim();
  let business_type = request.business_type.trim();
-
- if main_name.is_empty() {
- return Err("主体名不能为空".to_string());
- }
+ let area_id = request
+ .area_id
+ .as_deref()
+ .map(|value| value.trim())
+ .filter(|value| !value.is_empty());
 
  if business_type.is_empty() {
  return Err("办理类型不能为空".to_string());
  }
 
+ if main_name.is_empty() && area_id.is_none() {
+ return Err("主体名和地区至少填写一".to_string());
+ }
+
  let stored = resolve_config(None)?;
  let pool = connect_pool(&stored).await?;
- let accounts = query_accounts(&pool, main_name, business_type).await?;
+ let cols = resolve_assistant_cert_columns(&pool).await?;
+ let accounts = query_accounts(&pool, main_name, business_type, area_id).await?;
  let mut items = Vec::with_capacity(accounts.len());
 
  for account in accounts {
- let cert = query_latest_cert(&pool, &account.login_key).await?;
+ let cert = query_latest_cert(&pool, &cols, &account.login_key).await?;
  items.push(CertQueryItem { account, cert });
  }
 
  pool.close().await;
  Ok(CertQueryResponse { items })
+}
+
+/// 查询地区选项：只返回“有效账号 + 有效网站”组合下真实存在数据的地区，按账号数倒序。
+pub async fn list_cert_query_areas() -> Result<Vec<CertQueryAreaOption>, String> {
+  let stored = resolve_config(None)?;
+  let pool = connect_pool(&stored).await?;
+
+  let rows = sqlx::query(
+    r#"
+    SELECT CAST(rw.area_id AS CHAR) AS area_id,
+           COALESCE(rt.area_name, CONCAT('地区', rw.area_id)) AS area_name,
+           COALESCE(rt.area_code, '') AS area_code,
+           COUNT(DISTINCT rwa.login_key) AS account_count
+    FROM robot_website_account rwa
+    JOIN robot_account ra ON rwa.account_id = ra.id
+    JOIN robot_website rw ON rwa.website_id = rw.id
+    LEFT JOIN robot_template rt ON rt.area_id = rw.area_id
+    WHERE rwa.valid = 1
+      AND ra.status = 1
+      AND rw.valid = 1
+      AND rw.area_id > 0
+    GROUP BY rw.area_id, rt.area_name, rt.area_code
+    ORDER BY account_count DESC, rw.area_id
+    "#,
+  )
+  .fetch_all(&pool)
+  .await
+  .map_err(|error| format!("查询地区列表失败: {error}"))?;
+
+  let areas = rows
+    .into_iter()
+    .map(|row| CertQueryAreaOption {
+      area_id: row.try_get::<String, _>("area_id").unwrap_or_default(),
+      area_name: row.try_get::<String, _>("area_name").unwrap_or_default(),
+      area_code: row.try_get::<String, _>("area_code").unwrap_or_default(),
+      account_count: row.try_get::<i64, _>("account_count").unwrap_or(0),
+    })
+    .collect();
+
+  pool.close().await;
+  Ok(areas)
+}
+
+/// 手动填写 certInfo：校验 JSON → 按网厅口径加密 → 生成 assistant_cert 的 INSERT SQL。
+pub async fn build_manual_cert_insert(request: ManualCertRequest) -> Result<ManualCertResponse, String> {
+  let login_key = request.login_key.trim().to_string();
+  if login_key.is_empty() {
+    return Err("login_key 不能为空".to_string());
+  }
+
+  let stored = resolve_config(None)?;
+  let pool = connect_pool(&stored).await?;
+  let cols = resolve_assistant_cert_columns(&pool).await?;
+  pool.close().await;
+
+  let is_enc = cols.cert_column == "cert_info_enc";
+  let plain = crate::cert_info_sql::normalize_cert_info(&request.cert_info)?;
+  let cipher_text = if is_enc {
+    crate::cert_info_sql::encrypt_cert_info(&plain)?
+  } else {
+    String::new()
+  };
+
+  let sql = crate::cert_info_sql::build_insert_sql(
+    &cols,
+    &crate::cert_info_sql::ManualCertSqlInput {
+      account_code: login_key,
+      cert_info: plain,
+      blxm: request.blxm,
+      area_code: request.area_code,
+      cert_column_is_enc: is_enc,
+    },
+  )?;
+
+  Ok(ManualCertResponse {
+    sql,
+    cipher_text,
+    cert_column: cols.cert_column,
+  })
 }
 
 pub async fn query_robot_task_feedback_data(
@@ -233,27 +360,40 @@ async fn query_accounts(
  pool: &MySqlPool,
  main_name: &str,
  business_type: &str,
+ area_id: Option<&str>,
 ) -> Result<Vec<CertQueryAccount>, String> {
- let rows = sqlx::query(
+ // 主体名按“包含”模糊筛选（选了地区时同样生效）；两个条件都为空时由上层拒绝。
+ // 输入里的 % _ \ 由 escape_like_pattern 转义，避免被当作通配符。
+ let main_pattern = escape_like_pattern(main_name);
+ let main_clause = if main_name.is_empty() { "" } else { " AND ra.main_name LIKE ?" };
+ let area_clause = if area_id.is_some() { " AND rw.area_id = ?" } else { "" };
+ let sql = format!(
  r#"
  SELECT CAST(rwa.id AS CHAR) AS id,
  ra.main_name AS company_name,
  rwa.login_key,
  rw.blxm AS business_type,
  rwa.dwbh,
- CAST(ra.area_id AS CHAR) AS area_id
+ CAST(rw.area_id AS CHAR) AS area_id,
+ CAST(ra.nsrsbh AS CHAR) AS nsrsbh
  FROM robot_website_account rwa
  JOIN robot_account ra ON rwa.account_id = ra.id
  JOIN robot_website rw ON rwa.website_id = rw.id
- WHERE ra.main_name = ?
- AND rw.blxm = ?
+ WHERE rw.blxm = ?{main_clause}{area_clause}
  AND rwa.valid = 1
  AND ra.status = 1
  AND rw.valid = 1
+ ORDER BY ra.main_name, rwa.id
  "#,
- )
- .bind(main_name)
- .bind(business_type)
+ );
+ let mut query = sqlx::query(&sql).bind(business_type);
+ if !main_name.is_empty() {
+ query = query.bind(&main_pattern);
+ }
+ if let Some(area_id) = area_id {
+ query = query.bind(area_id);
+ }
+ let rows = query
  .fetch_all(pool)
  .await
  .map_err(|error| format!("查询账号失败: {error}"))?;
@@ -275,48 +415,66 @@ async fn query_accounts(
  business_type: row.try_get("business_type").unwrap_or(None),
  dwbh: row.try_get("dwbh").unwrap_or(None),
  area_id: row.try_get("area_id").unwrap_or(None),
+ nsrsbh: row.try_get("nsrsbh").unwrap_or(None),
  })
  })
  .collect()
 }
 
-async fn resolve_cert_info_column(pool: &MySqlPool) -> Result<String, String> {
- let rows = sqlx::query(
- r#"
- SELECT COLUMN_NAME
- FROM information_schema.COLUMNS
- WHERE TABLE_SCHEMA = DATABASE()
- AND TABLE_NAME = 'assistant_cert'
- AND COLUMN_NAME IN ('cert_info', 'cert_info_enc')
- "#,
- )
- .fetch_all(pool)
- .await
- .map_err(|error| format!("检测 assistant_cert 表结构失败: {error}"))?;
- let mut has_plain = false;
- let mut has_enc = false;
- for row in rows {
-  let name: Option<String> = row.try_get("COLUMN_NAME").unwrap_or(None);
-  match name.as_deref() {
-  Some("cert_info") => has_plain = true,
-  Some("cert_info_enc") => has_enc = true,
-  _ => {}
-  }
- }
- if has_plain {
-  Ok("`cert_info`".to_string())
- } else if has_enc {
-  Ok("`cert_info_enc`".to_string())
- } else {
-  Err("assistant_cert 表缺少 cert_info / cert_info_enc 列，请联系 DBA 确认表结构".to_string())
- }
+async fn resolve_assistant_cert_columns(
+  pool: &MySqlPool,
+) -> Result<crate::cert_info_sql::AssistantCertColumns, String> {
+  let rows = sqlx::query(
+    r#"
+    SELECT COLUMN_NAME
+    FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'assistant_cert'
+    "#,
+  )
+  .fetch_all(pool)
+  .await
+  .map_err(|error| format!("检测 assistant_cert 表结构失败: {error}"))?;
+
+  let mut names: Vec<String> = rows
+    .into_iter()
+    .filter_map(|row| row.try_get::<String, _>("COLUMN_NAME").ok())
+    .collect();
+  names.sort();
+  let has = |name: &str| names.iter().any(|n| n == name);
+
+  let cert_column = if has("cert_info") {
+    "cert_info".to_string()
+  } else if has("cert_info_enc") {
+    "cert_info_enc".to_string()
+  } else {
+    return Err("assistant_cert 表缺少 cert_info / cert_info_enc 列，请联系 DBA 确认表结构".to_string());
+  };
+
+  Ok(crate::cert_info_sql::AssistantCertColumns {
+    cert_column,
+    has_area_code: has("area_code"),
+    has_blxm: has("blxm"),
+    has_create_time: has("create_time"),
+    has_update_time: has("update_time"),
+    has_last_check_time: has("last_check_time"),
+    has_member_id: has("member_id"),
+    has_business_type: has("business_type"),
+    has_website_type: has("website_type"),
+    has_insurance_types: has("insurance_types"),
+    has_cert_type: has("cert_type"),
+    has_union_code: has("union_code"),
+    has_valid: has("valid"),
+  })
 }
 
 async fn query_latest_cert(
  pool: &MySqlPool,
+ cols: &crate::cert_info_sql::AssistantCertColumns,
  account_code: &str,
 ) -> Result<Option<CertQueryCert>, String> {
- let cert_column = resolve_cert_info_column(pool).await?;
+ let cert_column = format!("`{}`", cols.cert_column);
+ let is_enc = cols.cert_column == "cert_info_enc";
  // assistant_cert.cert_info 在新库中已改为 cert_info_enc（加密存储），按实际存在的列动态查询，
  // 并统一别名为 cert_info，保持前端接口不变。
  let sql = format!(
@@ -343,7 +501,7 @@ async fn query_latest_cert(
  let raw = raw.unwrap_or_default();
  // 新库 cert_info_enc 为加密存储：查询成功后在本机解密，页面最终展示解密后的 JSON 明文。
  // 解密为独立实现（crate::cert_info_decrypt），不复用加解密工具代码。
- let cert_info = if cert_column == "`cert_info_enc`" && !raw.trim().is_empty() {
+ let cert_info = if is_enc && !raw.trim().is_empty() {
  crate::cert_info_decrypt::decrypt_cert_info_enc(&raw).map_err(|error| {
  format!("cert_info_enc 解密失败（account_code={account_code}）: {error}")
  })?
@@ -480,6 +638,15 @@ async fn connect_pool(config: &ResolvedMysqlDatasourceConfig) -> Result<MySqlPoo
  .connect(&url)
  .await
  .map_err(|error| format!("连接 MySQL 失败: {error}"))
+}
+
+/// 把主体名包装成 LIKE 的“包含”模式：转义 `%`、`_`、`\`，避免用户输入被当作通配符。
+fn escape_like_pattern(input: &str) -> String {
+  let escaped = input
+    .replace('\\', "\\\\")
+    .replace('%', "\\%")
+    .replace('_', "\\_");
+  format!("%{escaped}%")
 }
 
 fn parse_task_id(input: &str) -> Result<i64, String> {
@@ -669,9 +836,16 @@ fn config_file_exists_in(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
  use super::{
- normalize_schema_name, parse_task_id, percent_encode, qualify_table_name,
+ normalize_schema_name, parse_task_id, escape_like_pattern, percent_encode, qualify_table_name,
  MysqlDatasourceConfig,
  };
+
+ #[test]
+ fn escape_like_pattern_wraps_and_escapes_wildcards() {
+ assert_eq!(escape_like_pattern("万达"), "%万达%");
+ assert_eq!(escape_like_pattern("100%"), "%100\\%%");
+ assert_eq!(escape_like_pattern("a_b"), "%a\\_b%");
+ }
 
  #[test]
  fn percent_encode_encodes_url_reserved_characters() {

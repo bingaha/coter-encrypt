@@ -29,7 +29,7 @@
 - 浏览器 Cookie 写入必须由本地安装的浏览器插件完成。
 - 插件不走插件商店，通过本地解压目录或 zip 解压后安装。
 - 插件目录固定放在仓库根目录 `browser-extension/`。
-- 桌面应用只保存一个插件 ID。默认浏览器如果不是安装该插件的浏览器，由用户自行调整默认浏览器或重新配置插件 ID。
+- 插件 ID 由 `browser-extension/manifest.json` 的 `key` 固定为 `kiimpmmmlfdnlemajkknpbmhiaaijdjm`；桌面应用、网页端和插件后台都使用这个 ID，不再要求用户手工配置。
 - 第一版只支持 Chromium 系浏览器，按 Chrome / Edge 使用。
 - URL 映射第一版只用本地 JSON 文件手工维护，不做编辑 UI。
 
@@ -64,8 +64,8 @@ website-url-mappings.json # area_id + 办理类型 -> 网站地址
 ## 已确认决策
 
 1. 浏览器范围：Chrome + Edge。
-2. 插件 ID：用户本地安装插件后，手动复制插件 ID 到桌面应用配置。
-3. 插件 ID 数量：桌面应用只保存一个插件 ID。
+2. 插件 ID：通过 manifest `key` 固定，桌面应用读取时统一覆盖为该 ID，不需要用户复制。
+3. 插件 ID 数量：全链路只使用一个固定 ID。
 4. URL 映射：本地 JSON 文件，第一版手工维护。
 5. 插件 host permissions：第一版使用 `<all_urls>`。
 6. WebSocket：`127.0.0.1` + 随机端口 + 30 秒超时。
@@ -284,3 +284,83 @@ chrome-extension://<插件ID>/bridge.html?port=...&token=...
 
 - `npm run tauri:build`：通过，重新生成 `target/release/bundle/nsis/CoterEncrypt_0.1.7_x64-setup.exe`。
 - `7z l target\release\bundle\nsis\CoterEncrypt_0.1.7_x64-setup.exe`：通过，安装包内已包含 `WebView2Loader.dll` 和 `CoterEncrypt.exe`。
+
+
+## 插件双调用模式与固定 ID
+
+### 开发任务
+
+1. [已完成] 保留桌面程序现有 `127.0.0.1` WebSocket + content script 调用链路。
+2. [已完成] 新增网页端 `chrome.runtime.sendMessage(扩展ID, ...)` 直接调用链路，由 background 的 `onMessageExternal` 处理。
+3. [已完成] 新增扩展选项页，配置允许直接调用的网页来源与可选调用令牌；`localhost` / `127.0.0.1` 默认允许。
+4. [已完成] 在 `manifest.json` 中写入固定 `key`，扩展 ID 固定为 `kiimpmmmlfdnlemajkknpbmhiaaijdjm`。
+5. [已完成] 桌面端 `browser-bridge.json` 读取时统一覆盖为固定 ID，设置页改为只读展示。
+6. [已完成] 新增 `browser-extension/web-client.js` 网页端调用封装。
+7. [已完成] 新增 `tools/extension-test/` 本地测试页，验证网页直调、Cookie、sessionStorage、localStorage。
+8. [已完成] 修复 `waitForTabLoad` 在目标页快速加载时可能错过 complete 事件的竞态。
+
+### 安全边界
+
+- 网页端调用只接受选项页允许的来源；默认仅本机开发地址。
+- 网页端可写任意目标站 Cookie，因此允许来源必须按部署域名严格配置；可选 `webBridgeToken` 作为额外门槛。
+- 私钥保存在 `.keys/coter-cookie-bridge.pem`，不进入插件 zip，也不提交到仓库。
+
+### 验证记录
+
+- `node --check browser-extension/background.js`：通过。
+- `node --check browser-extension/content-script.js`：通过。
+- `node --check browser-extension/options.js`：通过。
+- `node --check browser-extension/web-client.js`：通过。
+- manifest `key` 重新计算扩展 ID：`kiimpmmmlfdnlemajkknpbmhiaaijdjm`，与常量一致。
+- `cargo test -p coter-encrypt-desktop browser_bridge -- --nocapture`：12 个测试通过。
+- `npm --prefix frontend run build`：通过。
+- `bash tools/package-browser-extension.sh`：通过，zip 内 6 个文件，未包含 `.keys/`。
+- `npm run tauri:build`：通过，生成 `target/release/CoterEncrypt`、deb 和 AppImage。
+
+## 地区列表恢复加载（已完成）
+
+设置关闭后刷新，空列表展开时重试。npm --prefix frontend run build 通过。
+
+地区首次失败后重新展开及重复请求合并的模拟测试通过。
+
+## 独立启动本地浏览器（已完成）
+
+设置页单独启动 Chrome，不传递凭证。npm --prefix frontend run build 通过，cargo test -p coter-encrypt-desktop local_browser 通过（1 项，覆盖端口占用、释放和非法端口）。未做桌面实机联调。
+
+## 0.2.14 本地生产构建与安装（已完成）
+
+npm run tauri:build -- --bundles deb 通过。提取 deb 正式程序安装到 ~/.local/bin，cmp 一致，用户会话 PATH 验证通过。系统包仍为 0.2.13。
+
+## 查询结果选择浏览器打开（已完成）
+
+多配置管理、旧配置迁移及上次选择记忆，按映射打开网址。配置模拟测试、Rust local_browser 两项测试、前端构建和正式 deb 构建通过。用户级安装与 deb 内容一致，未做真实网厅联调。
+
+## 查询结果标题独占一行（已完成）
+
+单位名称与状态独占首行，操作按钮在下方换行。git diff --check、正式 deb 构建及用户级安装文件比对通过。
+
+## 多浏览器选择打开（已完成）
+
+### 需求
+
+在线凭证查询「选择浏览器打开」与设置 → 云生「选择浏览器打开」「登录成功后打开浏览器」统一支持多浏览器配置选择，保留系统默认浏览器与现有 Bridge Cookie / Storage 链路。
+
+### 开发任务
+
+1. [已完成] 扩展 Rust 本地浏览器配置：多套配置持久化到 `local-browsers.json`、新增/修改/删除/保存、端口占用检测与明确错误提示。
+2. [已完成] Bridge / 云生登录支持按目标浏览器打开桥接页，保持 Cookie / Storage 写入逻辑不变。
+3. [已完成] 新增前端共享浏览器选择组件 `BrowserPickerModal.vue` 与配置 composable `localBrowsers.js`，两个业务页面共用配置和选择弹窗。
+4. [已完成] 在线凭证查询将「默认浏览器打开」改为「选择浏览器打开」，移除仅打开普通网址的临时按钮，选择本地浏览器同样走 Bridge 写入 Cookie / Storage。
+5. [已完成] 设置 → 云生「选择浏览器打开」走共享选择弹窗；「登录成功后打开浏览器」支持选择并持久化目标浏览器。
+6. [已完成] 更新 README 与计划验证记录。
+
+### 验证记录
+
+- `cargo test -p coter-encrypt-desktop local_browser -- --nocapture`：通过，5 项测试（端口占用、配置规范化、非法/重复配置、占用端口打开提示等）。
+- `cargo test -p coter-encrypt-desktop yunsheng_auth -- --nocapture`：通过，27 项测试（登录副作用与目标浏览器规范化）。
+- `cargo test -p coter-encrypt-desktop browser_bridge -- --nocapture`：通过，12 项测试。
+- `cargo check -p coter-encrypt-desktop`：通过。
+- `npm --prefix frontend run build`：通过。
+- `npm run tauri:build -- --bundles deb`：通过，生成 `target/release/CoterEncrypt` 与 `target/release/bundle/deb/CoterEncrypt_0.2.14_amd64.deb`。
+- 本地安装：提取 deb 内 `/usr/bin/CoterEncrypt` 原子替换 `~/.local/bin/CoterEncrypt`，与 deb 内容 `cmp` 一致；运行中的旧版本进程需重启应用后生效。
+- 未做真实网厅与多浏览器实机联调；需在对应浏览器用户数据目录中安装并启用 Cookie Bridge 插件。

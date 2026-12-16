@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser_bridge;
+mod local_browser;
 mod cert_info_decrypt;
+mod cert_info_sql;
 mod cert_query;
 mod crypto;
 mod executor;
@@ -130,6 +132,18 @@ async fn query_cert_info(
     request: cert_query::CertQueryRequest,
 ) -> Result<cert_query::CertQueryResponse, String> {
     cert_query::query_cert_info(request).await
+}
+
+#[tauri::command]
+async fn list_cert_query_areas() -> Result<Vec<cert_query::CertQueryAreaOption>, String> {
+    cert_query::list_cert_query_areas().await
+}
+
+#[tauri::command]
+async fn build_manual_cert_insert(
+    request: cert_query::ManualCertRequest,
+) -> Result<cert_query::ManualCertResponse, String> {
+    cert_query::build_manual_cert_insert(request).await
 }
 
 #[tauri::command]
@@ -497,6 +511,10 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            local_browser::launch_local_browser,
+            local_browser::load_local_browsers,
+            local_browser::save_local_browsers,
+            local_browser::check_local_browser_port,
             ping,
             write_text_file,
             list_projects,
@@ -513,6 +531,8 @@ fn main() {
             save_mysql_datasource_config,
             test_mysql_datasource,
             query_cert_info,
+            list_cert_query_areas,
+            build_manual_cert_insert,
             query_robot_task_feedback_data,
             load_browser_bridge_config,
             save_browser_bridge_config,

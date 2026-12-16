@@ -1,5 +1,19 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import BrowserPickerModal from '@/components/BrowserPickerModal.vue'
+import {
+  SYSTEM_DEFAULT_BROWSER_ID,
+  browserDisplayName,
+  browserPickerOptions,
+  browserTargetId,
+  browsers,
+  checkLocalBrowserPort,
+  ensureLocalBrowsersLoaded,
+  launchBrowser,
+  normalizeBrowserSelection,
+  rememberBrowserSelection,
+  saveBrowsers
+} from '@/composables/localBrowsers'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import {
   NButton,
   NCheckbox,
@@ -7,6 +21,8 @@ import {
   NInput,
   NInputNumber,
   NModal,
+  NSelect,
+  NPopconfirm,
   NRadio,
   NRadioGroup,
   NSpace,
@@ -26,10 +42,7 @@ import {
 import { useAppSettings } from '@/composables/useAppSettings'
 import { useMysqlDatasourceConfig } from '@/composables/useMysqlDatasourceConfig'
 import { useHttpProxyConfig } from '@/composables/useHttpProxyConfig'
-import {
-  loadBrowserBridgeConfig,
-  saveBrowserBridgeConfig
-} from '@/api/certQuery'
+import { loadBrowserBridgeConfig } from '@/api/certQuery'
 import {
   loadYunshengAuthToken,
   loginYunsheng,
@@ -67,14 +80,92 @@ const {
   loadConfig: loadProxyConfig
 } = useHttpProxyConfig()
 
+const browser = ref({})
+const launching = ref(false)
+const portStatus = ref({ checking: false, available: null, message: '' })
+let portCheckTimer = null
+const localBrowserSelectOptions = computed(() => browsers.value.map(item => ({
+  label: `${item.name || '未命名浏览器'} · ${item.port}`,
+  value: item.id
+})))
+
+const schedulePortCheck = () => {
+  clearTimeout(portCheckTimer)
+  const port = Number(browser.value.port)
+  if (!port) {
+    portStatus.value = { checking: false, available: null, message: '' }
+    return
+  }
+  portStatus.value = { checking: true, available: null, message: '' }
+  portCheckTimer = setTimeout(async () => {
+    const status = await checkLocalBrowserPort(port)
+    if (Number(browser.value.port) !== port) return
+    portStatus.value = { checking: false, ...status }
+  }, 250)
+}
+
+const editBrowser = (entry) => {
+  portStatus.value = { checking: false, available: null, message: '' }
+  browser.value = entry ? { ...entry } : {
+    id: null, name: '', executable: browser.value.executable || '',
+    profile: '', port: 9222
+  }
+  schedulePortCheck()
+}
+watch(() => browser.value.port, schedulePortCheck)
+
+const removeBrowser = async () => {
+  if (!browser.value.id) return
+  try {
+    const remaining = browsers.value.filter(b => b.id !== browser.value.id)
+    await saveBrowsers(remaining)
+    editBrowser(remaining[0] || null)
+    message.success('浏览器配置已删除')
+  } catch (error) {
+    message.error(error?.message || String(error))
+  }
+}
+
+const saveBrowser = async (launch) => {
+  let entry = {
+    ...browser.value,
+    name: String(browser.value.name || '').trim(),
+    executable: String(browser.value.executable || '').trim(),
+    profile: String(browser.value.profile || '').trim(),
+    port: Number(browser.value.port)
+  }
+  if (!entry.name || !entry.port || !entry.executable || !entry.profile) {
+    message.warning('请填写名称、浏览器路径、用户数据目录和调试端口')
+    return
+  }
+  if (browsers.value.some(b => b.id !== entry.id && b.name === entry.name)) {
+    message.warning('配置名称已存在')
+    return
+  }
+  try {
+    if (entry.id) {
+      await saveBrowsers(browsers.value.map(b => b.id === entry.id ? entry : b))
+    } else {
+      entry = { ...entry, id: crypto.randomUUID() }
+      await saveBrowsers([...browsers.value, entry])
+    }
+    editBrowser(entry)
+    if (!launch) return message.success('浏览器配置已保存')
+    launching.value = true
+    await launchBrowser(entry)
+    message.success('已发送浏览器启动请求')
+  } catch (error) {
+    message.error(error?.message || String(error))
+  } finally {
+    launching.value = false
+  }
+}
+
+onUnmounted(() => clearTimeout(portCheckTimer))
+
 const bridgeForm = ref({ extensionId: '' })
 const hasSavedBridgeConfig = ref(false)
 const loadingBridge = ref(false)
-const savingBridge = ref(false)
-
-const canSaveBridgeConfig = computed(() =>
-  /^[a-p]{32}$/.test(String(bridgeForm.value.extensionId || '').trim())
-)
 
 const defaultCookieFile = () => ({
   path: '',
@@ -86,12 +177,18 @@ const yunshengForm = ref({
   password: '',
   cookies: '',
   cookieFiles: [defaultCookieFile()],
-  openBrowserOnLogin: false
+  openBrowserOnLogin: false,
+  loginBrowserId: SYSTEM_DEFAULT_BROWSER_ID
 })
 const loadingYunsheng = ref(false)
 const savingYunsheng = ref(false)
 const loggingInYunsheng = ref(false)
 const openingBrowser = ref(false)
+const yunshengBrowserPickerVisible = ref(false)
+let browserFormInitialized = false
+
+const targetBrowserLabel = (browserId) =>
+  browserId === SYSTEM_DEFAULT_BROWSER_ID ? '默认浏览器' : browserDisplayName(browserId)
 
 const applyYunshengConfig = (data) => {
   const files = Array.isArray(data?.cookieFiles) && data.cookieFiles.length
@@ -105,7 +202,8 @@ const applyYunshengConfig = (data) => {
     password: data?.password || '',
     cookies: data?.cookies || '',
     cookieFiles: files,
-    openBrowserOnLogin: !!data?.openBrowserOnLogin
+    openBrowserOnLogin: !!data?.openBrowserOnLogin,
+    loginBrowserId: normalizeBrowserSelection(data?.loginBrowserId)
   }
 }
 
@@ -139,6 +237,13 @@ const loadTabData = async (tab) => {
     await loadDatasourceConfig({ force: true })
   } else if (tab === 'proxy') {
     await loadProxyConfig({ force: true })
+  } else if (tab === 'localBrowser') {
+    if (!browserFormInitialized) {
+      editBrowser(browsers.value[0] || null)
+      browserFormInitialized = true
+    } else {
+      schedulePortCheck()
+    }
   } else if (tab === 'browser') {
     await loadBridgeConfig()
   } else if (tab === 'yunsheng') {
@@ -148,12 +253,21 @@ const loadTabData = async (tab) => {
 
 watch(
   () => [settingsVisible.value, settingsTab.value],
-  ([visible, tab]) => {
+  async ([visible, tab]) => {
     if (visible) {
+      try {
+        await ensureLocalBrowsersLoaded()
+      } catch (error) {
+        message.error(error?.message || '读取本地浏览器配置失败')
+      }
       loadTabData(tab)
     }
   }
 )
+
+watch(browsers, () => {
+  yunshengForm.value.loginBrowserId = normalizeBrowserSelection(yunshengForm.value.loginBrowserId)
+})
 
 const handleSaveDatasource = async () => {
   if (!canSaveDatasource.value) {
@@ -190,26 +304,6 @@ const handleSaveProxy = async () => {
   }
 }
 
-const handleSaveBridge = async () => {
-  if (!canSaveBridgeConfig.value) {
-    message.warning('请填写 32 位 a-p 格式的浏览器插件 ID')
-    return
-  }
-  savingBridge.value = true
-  try {
-    const response = await saveBrowserBridgeConfig({
-      extensionId: bridgeForm.value.extensionId.trim()
-    })
-    bridgeForm.value.extensionId = response.data?.extensionId || bridgeForm.value.extensionId.trim()
-    hasSavedBridgeConfig.value = Boolean(bridgeForm.value.extensionId)
-    message.success('浏览器插件配置已保存')
-  } catch (error) {
-    message.error(error?.message || '保存浏览器插件配置失败')
-  } finally {
-    savingBridge.value = false
-  }
-}
-
 const addCookieFile = () => {
   yunshengForm.value.cookieFiles.push(defaultCookieFile())
 }
@@ -233,7 +327,8 @@ const handleSaveYunsheng = async () => {
         path: String(item.path || '').trim(),
         enabled: !!item.enabled
       })),
-      openBrowserOnLogin: !!yunshengForm.value.openBrowserOnLogin
+      openBrowserOnLogin: !!yunshengForm.value.openBrowserOnLogin,
+      loginBrowserId: browserTargetId(yunshengForm.value.loginBrowserId)
     }
     const response = await saveYunshengAuthToken(payload)
     applyYunshengConfig(response.data)
@@ -268,12 +363,20 @@ const handleLoginYunsheng = async () => {
         path: String(item.path || '').trim(),
         enabled: !!item.enabled
       })),
-      openBrowserOnLogin: !!yunshengForm.value.openBrowserOnLogin
+      openBrowserOnLogin: !!yunshengForm.value.openBrowserOnLogin,
+      loginBrowserId: browserTargetId(yunshengForm.value.loginBrowserId)
     }
+    const openTarget = yunshengForm.value.openBrowserOnLogin
+      ? yunshengForm.value.loginBrowserId
+      : null
     await saveYunshengAuthToken(payload)
     const response = await loginYunsheng()
     applyYunshengConfig(response.data)
-    message.success('登录成功，Cookie 已更新')
+    message.success(
+      openTarget
+        ? `登录成功，Cookie 已更新，已在${targetBrowserLabel(openTarget)}中打开`
+        : '登录成功，Cookie 已更新'
+    )
   } catch (error) {
     message.error(error?.message || '登录失败')
   } finally {
@@ -281,22 +384,46 @@ const handleLoginYunsheng = async () => {
   }
 }
 
-const handleOpenYunshengBrowser = async () => {
+const handleOpenYunshengBrowser = () => {
   const cookieHeader = String(yunshengForm.value.cookies || '').trim()
   if (!cookieHeader) {
     message.warning('请先填写 Cookie')
     return
   }
+  yunshengBrowserPickerVisible.value = true
+}
+
+const confirmOpenYunshengBrowser = async (browserId) => {
+  const cookieHeader = String(yunshengForm.value.cookies || '').trim()
+  if (!cookieHeader) {
+    message.warning('请先填写 Cookie')
+    yunshengBrowserPickerVisible.value = false
+    return
+  }
+  if (openingBrowser.value) return
   openingBrowser.value = true
   try {
-    const response = await openYunshengBrowserWithCookies(cookieHeader)
+    await rememberBrowserSelection(browserId)
+    const response = await openYunshengBrowserWithCookies(
+      cookieHeader,
+      browserTargetId(browserId)
+    )
     const written = response.data?.written ?? 0
-    message.success(`已打开浏览器并写入 ${written} 条 Cookie`)
+    yunshengBrowserPickerVisible.value = false
+    if (response.data?.notice) {
+      message.warning(response.data.notice)
+    }
+    message.success(`已在${targetBrowserLabel(browserId)}中打开，写入 ${written} 条 Cookie`)
   } catch (error) {
     message.error(error?.message || '打开浏览器失败')
   } finally {
     openingBrowser.value = false
   }
+}
+
+const handleManageBrowsersFromYunsheng = () => {
+  yunshengBrowserPickerVisible.value = false
+  settingsTab.value = 'localBrowser'
 }
 </script>
 
@@ -454,47 +581,98 @@ const handleOpenYunshengBrowser = async () => {
         </div>
       </n-tab-pane>
 
+      <n-tab-pane name="localBrowser" tab="本地浏览器">
+        <div class="tab-panel">
+          <label class="field-block">
+            <span>浏览器配置</span>
+            <n-select :value="browser.id" :options="localBrowserSelectOptions" placeholder="新增配置"
+              @update:value="id => editBrowser(browsers.find(b => b.id === id))" />
+          </label>
+          <n-space>
+            <n-button @click="editBrowser(null)">新增配置</n-button>
+            <n-popconfirm @positive-click="removeBrowser">
+              <template #trigger><n-button :disabled="!browser.id">删除配置</n-button></template>
+              确认删除此配置？浏览器数据目录会保留。
+            </n-popconfirm>
+          </n-space>
+          <label class="field-block">
+            <span>浏览器名称</span>
+            <n-input v-model:value="browser.name" placeholder="例如：乌兰察布公积金" />
+          </label>
+          <label class="field-block">
+            <span>浏览器可执行文件</span>
+            <n-input
+              v-model:value="browser.executable"
+              placeholder="例如：/opt/google/chrome-for-testing-linux64-149/chrome"
+            />
+          </label>
+          <label class="field-block">
+            <span>用户数据目录（支持 ~/ 和 $HOME/）</span>
+            <n-input
+              v-model:value="browser.profile"
+              placeholder="例如：~/.bfa/profiles/乌兰察布公积金"
+            />
+          </label>
+          <label class="field-block">
+            <span>调试端口</span>
+            <n-input-number v-model:value="browser.port" :min="1" :max="65535" :precision="0" />
+            <n-text v-if="portStatus.checking" depth="3" class="field-hint">
+              正在检测调试端口...
+            </n-text>
+            <n-text
+              v-else-if="portStatus.available === false"
+              type="warning"
+              class="field-hint"
+            >
+              {{ portStatus.message }}，请确认是否被其他程序占用。
+            </n-text>
+            <n-text
+              v-else-if="portStatus.available"
+              depth="3"
+              class="field-hint"
+            >
+              {{ portStatus.message }}
+            </n-text>
+          </label>
+          <n-text depth="3">
+            配置会持久化保存。每个浏览器请使用独立的用户数据目录，并在该浏览器中安装 Cookie Bridge 插件；启动后可自行登录目标网站。
+          </n-text>
+          <n-space>
+            <n-button @click="saveBrowser(false)">保存配置</n-button>
+            <n-button type="primary" :loading="launching" @click="saveBrowser(true)">保存并启动浏览器</n-button>
+          </n-space>
+        </div>
+      </n-tab-pane>
+
       <n-tab-pane name="browser" tab="浏览器插件">
         <div class="tab-panel" :class="{ 'is-loading': loadingBridge }">
           <div class="status-row">
             <n-text depth="3">
-              {{ hasSavedBridgeConfig ? '已保存插件 ID' : '未配置插件 ID' }}
+              {{ hasSavedBridgeConfig ? '插件 ID 已固定' : '插件 ID 未读取' }}
               · 用于凭证查询打开网站与云生 Cookie 桥接
             </n-text>
             <n-tag :type="hasSavedBridgeConfig ? 'success' : 'warning'" size="small">
-              {{ hasSavedBridgeConfig ? '已配置' : '待配置' }}
+              {{ hasSavedBridgeConfig ? '已固定' : '待读取' }}
             </n-tag>
           </div>
 
           <label class="field-block">
-            <span>插件 ID</span>
+            <span>插件 ID（已固定）</span>
             <n-input
               v-model:value="bridgeForm.extensionId"
-              placeholder="Chrome/Edge 扩展页面中的 32 位插件 ID（a-p）"
-              clearable
+              readonly
             />
+            <n-text depth="3" class="field-hint">
+              由插件 manifest 的 key 固定，桌面程序会自动使用该 ID，无需修改。
+            </n-text>
           </label>
-
-          <div class="modal-actions">
-            <n-button
-              type="primary"
-              :disabled="!canSaveBridgeConfig"
-              :loading="savingBridge"
-              @click="handleSaveBridge"
-            >
-              <template #icon>
-                <n-icon><SaveOutline /></n-icon>
-              </template>
-              保存插件 ID
-            </n-button>
-          </div>
         </div>
       </n-tab-pane>
 
       <n-tab-pane name="yunsheng" tab="云生">
         <div class="tab-panel" :class="{ 'is-loading': loadingYunsheng }">
           <n-text depth="3" class="hint">
-            可配置账号密码自动登录，或随时手动粘贴 Cookie。保存时按勾选同步到本地文件且不会自动打开浏览器；登录成功则按勾选写文件，并在勾选「登录后打开浏览器」时桥接打开 shebaorobot。
+            可配置账号密码自动登录，或随时手动粘贴 Cookie。保存时按勾选同步到本地文件且不会自动打开浏览器；登录成功则按勾选写文件，并在勾选「登录后打开浏览器」时按所选目标浏览器桥接打开 shebaorobot。
           </n-text>
 
           <div class="yunsheng-grid">
@@ -553,9 +731,21 @@ const handleOpenYunshengBrowser = async () => {
             </div>
           </div>
 
-          <n-checkbox v-model:checked="yunshengForm.openBrowserOnLogin">
-            登录成功后打开浏览器并写入 Cookie（shebaorobot）
-          </n-checkbox>
+          <div class="login-browser-controls">
+            <n-checkbox v-model:checked="yunshengForm.openBrowserOnLogin">
+              登录成功后打开浏览器并写入 Cookie（shebaorobot）
+            </n-checkbox>
+            <label class="field-block">
+              <span>登录后目标浏览器</span>
+              <n-select
+                v-model:value="yunshengForm.loginBrowserId"
+                :options="browserPickerOptions"
+              />
+              <n-text depth="3" class="field-hint">
+                可选系统默认浏览器或「设置 → 本地浏览器」中配置的浏览器。
+              </n-text>
+            </label>
+          </div>
 
           <div class="modal-actions yunsheng-actions">
             <n-button
@@ -576,7 +766,7 @@ const handleOpenYunshengBrowser = async () => {
               <template #icon>
                 <n-icon><OpenOutline /></n-icon>
               </template>
-              用当前 Cookie 打开浏览器
+              选择浏览器打开
             </n-button>
             <n-button
               type="primary"
@@ -599,6 +789,13 @@ const handleOpenYunshengBrowser = async () => {
       </div>
     </template>
   </n-modal>
+  <BrowserPickerModal
+    v-model:show="yunshengBrowserPickerVisible"
+    :busy="openingBrowser"
+    description="将把当前 Cookie 写入所选浏览器并打开 shebaorobot。"
+    @confirm="confirmOpenYunshengBrowser"
+    @manage="handleManageBrowsersFromYunsheng"
+  />
 </template>
 
 <style scoped>
@@ -703,6 +900,11 @@ const handleOpenYunshengBrowser = async () => {
 
 .yunsheng-actions {
   margin-top: 4px;
+}
+
+.login-browser-controls {
+  display: grid;
+  gap: 10px;
 }
 
 @media (max-width: 560px) {

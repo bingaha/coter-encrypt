@@ -6,6 +6,7 @@ use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri_plugin_opener::OpenerExt;
+use crate::local_browser;
 use tokio::{
  io::{AsyncReadExt, AsyncWriteExt},
  net::{TcpListener, TcpStream},
@@ -21,6 +22,10 @@ const PLUGIN_CONFIG_FILE_NAME: &str = "browser-bridge.json";
 const URL_MAPPINGS_FILE_NAME: &str = "website-url-mappings.json";
 const BRIDGE_TIMEOUT_SECONDS: u64 = 30;
 const HTTP_REQUEST_LIMIT_BYTES: usize = 8192;
+
+/// 插件 manifest 中 `key` 固定后生成的扩展 ID。
+/// 桌面程序、网页端和插件三处必须使用同一个 ID。
+pub const FIXED_BROWSER_EXTENSION_ID: &str = "kiimpmmmlfdnlemajkknpbmhiaaijdjm";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,6 +75,8 @@ pub struct OpenWithCookiesRequest {
  pub area_id: String,
  pub business_type: String,
  pub cert_info: String,
+ #[serde(default)]
+ pub browser_id: Option<String>,
 }
 
 /// 直接指定目标 URL + Cookie 请求头字符串（供云生设置等场景，不走 area_id 映射）。
@@ -78,6 +85,8 @@ pub struct OpenWithCookiesRequest {
 pub struct OpenUrlWithCookieHeaderRequest {
  pub target_url: String,
  pub cookie_header: String,
+ #[serde(default)]
+ pub browser_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +95,8 @@ pub struct OpenWithCookiesResponse {
  pub target_url: String,
  pub written: usize,
  pub errors: Vec<String>,
+ #[serde(default, skip_serializing_if = "Option::is_none")]
+ pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,31 +145,37 @@ struct BridgeResult {
 }
 
 pub fn load_browser_bridge_config() -> Result<BrowserBridgeConfig, String> {
- let path = browser_bridge_config_path()?;
+    let path = browser_bridge_config_path()?;
 
- if !path.is_file() {
- return Ok(BrowserBridgeConfig {
- extension_id: String::new(),
- });
- }
+    if !path.is_file() {
+        return Ok(BrowserBridgeConfig {
+            extension_id: FIXED_BROWSER_EXTENSION_ID.to_string(),
+        });
+    }
 
- let content = fs::read_to_string(&path)
- .map_err(|error| format!("读取浏览器插件配置失败 {}: {error}", path.display()))?;
+    let content = fs::read_to_string(&path)
+        .map_err(|error| format!("读取浏览器插件配置失败 {}: {error}", path.display()))?;
 
- serde_json::from_str(&content).map_err(|error| format!("解析浏览器插件配置失败: {error}"))
+    // 兼容旧配置文件：插件 ID 已由 manifest.key 固定，读取时统一覆盖。
+    let _: BrowserBridgeConfig = serde_json::from_str(&content)
+        .map_err(|error| format!("解析浏览器插件配置失败: {error}"))?;
+
+    Ok(BrowserBridgeConfig {
+        extension_id: FIXED_BROWSER_EXTENSION_ID.to_string(),
+    })
 }
 
 pub fn save_browser_bridge_config(
- config: BrowserBridgeConfig,
+    _config: BrowserBridgeConfig,
 ) -> Result<BrowserBridgeConfig, String> {
- let normalized = BrowserBridgeConfig {
- extension_id: config.extension_id.trim().to_string(),
- };
+    let normalized = BrowserBridgeConfig {
+        extension_id: FIXED_BROWSER_EXTENSION_ID.to_string(),
+    };
 
- validate_extension_id(&normalized.extension_id)?;
- write_json_file(&browser_bridge_config_path()?, &normalized)?;
+    validate_extension_id(&normalized.extension_id)?;
+    write_json_file(&browser_bridge_config_path()?, &normalized)?;
 
- Ok(normalized)
+    Ok(normalized)
 }
 
 pub fn load_website_url_mappings() -> Result<Vec<WebsiteUrlMapping>, String> {
@@ -234,7 +251,14 @@ pub async fn open_default_browser_with_cookies(
  return Err("cert_info 中未找到 cookies 或存储规则".to_string());
  }
 
- open_browser_bridge(app, target_url, cookies, storage_items).await
+ open_browser_bridge(
+ app,
+ target_url,
+ cookies,
+ storage_items,
+ request_browser_id(request.browser_id.as_deref()),
+ )
+ .await
 }
 
 /// 用 Cookie 请求头字符串桥接打开指定 URL（不依赖 area_id 网站映射）。
@@ -257,7 +281,21 @@ pub async fn open_browser_with_url_cookie_header(
  return Err("Cookie 为空或无法解析，请先配置完整 Cookie".to_string());
  }
 
- open_browser_bridge(app, target_url, cookies, Vec::new()).await
+ open_browser_bridge(
+ app,
+ target_url,
+ cookies,
+ Vec::new(),
+ request_browser_id(request.browser_id.as_deref()),
+ )
+ .await
+}
+
+fn request_browser_id(value: Option<&str>) -> Option<String> {
+ value
+ .map(str::trim)
+ .filter(|value| !value.is_empty() && *value != local_browser::DEFAULT_BROWSER_ID)
+ .map(str::to_string)
 }
 
 async fn open_browser_bridge(
@@ -265,9 +303,14 @@ async fn open_browser_bridge(
  target_url: String,
  cookies: Vec<BridgeCookie>,
  storage_items: Vec<StorageItem>,
+ browser_id: Option<String>,
 ) -> Result<OpenWithCookiesResponse, String> {
  let config = load_browser_bridge_config()?;
  validate_extension_id(&config.extension_id)?;
+ let target_browser = match browser_id.as_deref() {
+ Some(id) => Some(local_browser::resolve_browser(id)?),
+ None => None,
+ };
 
  let request_id = random_token(18);
  let token = random_token(32);
@@ -293,21 +336,35 @@ async fn open_browser_bridge(
  storage_items,
  };
 
+ let notice = if let Some(browser) = target_browser.as_ref() {
+ local_browser::open_url_in_browser(browser, &bridge_url)?
+ } else {
  app.opener()
  .open_url(bridge_url, None::<&str>)
  .map_err(|error| format!("打开本地浏览器桥接页失败: {error}"))?;
+ None
+ };
 
  let result = timeout(
  Duration::from_secs(BRIDGE_TIMEOUT_SECONDS),
  serve_bridge_once(listener, addr, token, request_id, payload),
  )
  .await
- .map_err(|_| "等待浏览器插件响应超时".to_string())??;
+ .map_err(|_| match target_browser.as_ref() {
+ Some(browser) => format!(
+ "等待浏览器插件响应超时，请确认浏览器「{}」已安装并启用 Cookie Bridge 插件",
+ browser.name
+ ),
+ None => "等待浏览器插件响应超时，请确认默认浏览器已安装并启用 Cookie Bridge 插件"
+ .to_string(),
+ })?;
+ let result = result?;
 
  Ok(OpenWithCookiesResponse {
  target_url,
  written: result.written,
  errors: result.errors,
+ notice,
  })
 }
 
@@ -888,7 +945,12 @@ fn resolve_storage_items(
 
 #[cfg(test)]
 mod tests {
- use super::{cookies_from_header, extract_cookies, validate_extension_id};
+    use super::{cookies_from_header, extract_cookies, validate_extension_id};
+
+    #[test]
+    fn fixed_extension_id_is_valid() {
+        assert!(validate_extension_id(super::FIXED_BROWSER_EXTENSION_ID).is_ok());
+    }
 
  #[test]
  fn cookies_from_header_splits_pairs() {

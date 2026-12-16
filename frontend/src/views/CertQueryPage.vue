@@ -1,4 +1,12 @@
 <script setup>
+import BrowserPickerModal from '@/components/BrowserPickerModal.vue'
+import {
+ SYSTEM_DEFAULT_BROWSER_ID,
+ browserDisplayName,
+ browserTargetId,
+ ensureLocalBrowsersLoaded,
+ rememberBrowserSelection
+} from '@/composables/localBrowsers'
 import { computed, inject, onMounted, ref, watch } from 'vue'
 import {
  NButton,
@@ -25,6 +33,8 @@ import {
 } from '@vicons/ionicons5'
 import { useConfigStore } from '@/store'
 import {
+ buildManualCertInsert,
+ listCertQueryAreas,
  loadBrowserBridgeConfig,
  loadWebsiteUrlMappings,
  openDefaultBrowserWithCookies,
@@ -75,11 +85,18 @@ const sourceTypeOptions = [
 
 const queryForm = ref({
  mainName: '',
+ areaId: null,
  businessType: '公积金'
 })
+const areaOptions = ref([])
+const loadingAreas = ref(false)
 const querying = ref(false)
 const queryItems = ref([])
 const copiedKey = ref('')
+// 每条结果手动填写的 certInfo（key 为 loginKey）
+const manualCertInfo = ref({})
+const manualSql = ref({})
+const buildingSqlKey = ref('')
 
 const businessTypeOptions = [
  '公积金',
@@ -112,10 +129,13 @@ const businessTypeOptions = [
 
 const canQuery = computed(() => {
  return Boolean(
- queryForm.value.mainName.trim() &&
+ (queryForm.value.mainName.trim() || queryForm.value.areaId) &&
  queryForm.value.businessType.trim()
  )
 })
+
+const hasCertCount = computed(() => queryItems.value.filter(item => item.cert).length)
+const missingCertCount = computed(() => queryItems.value.length - hasCertCount.value)
 
 const resultCountLabel = computed(() => {
  if (!queryItems.value.length) {
@@ -154,7 +174,7 @@ const loadBridgeConfig = async () => {
 watch(settingsVisible, async (visible, wasVisible) => {
  if (wasVisible && !visible) {
  await loadConfig({ force: true })
- await loadBridgeConfig()
+ await Promise.all([loadBridgeConfig(), loadAreas()])
  }
 })
 
@@ -170,6 +190,45 @@ const loadMappings = async () => {
  }
 }
 
+/** 地区下拉数据源：robot_website.area_id 关联 robot_template.area_name/area_code */
+let areaRequest = 0
+const loadAreas = async () => {
+ const request = ++areaRequest
+ loadingAreas.value = true
+ try {
+ const response = await listCertQueryAreas()
+ if (request !== areaRequest) return
+ const areas = response.data || []
+ areaOptions.value = areas.map(area => ({
+ label: `${area.areaName}（${area.accountCount} 个单位）`,
+ value: String(area.areaId),
+ areaCode: area.areaCode || '',
+ areaName: area.areaName || ''
+ }))
+ if (!areaOptions.value.some(option => option.value === queryForm.value.areaId)) {
+ queryForm.value.areaId = null
+ }
+ if (areas.length === 0) {
+ message.warning('未读取到地区数据，请确认数据库连接可用')
+ }
+ } catch (error) {
+ if (request !== areaRequest) return
+ areaOptions.value = []
+ queryForm.value.areaId = null
+ message.error(error?.message || '读取地区列表失败')
+ } finally {
+ if (request === areaRequest) loadingAreas.value = false
+ }
+}
+
+const handleAreaDropdown = (show) => {
+ if (show && !loadingAreas.value && !areaOptions.value.length) loadAreas()
+}
+
+const currentArea = computed(() => {
+ return areaOptions.value.find(option => option.value === queryForm.value.areaId) || null
+})
+
 const handleQuery = async () => {
  if (!canQuery.value) {
  message.warning('请填写查询条件')
@@ -184,10 +243,12 @@ const handleQuery = async () => {
 
  querying.value = true
  copiedKey.value = ''
+ manualSql.value = {}
  try {
  const response = await queryCertInfo({
  mainName: queryForm.value.mainName.trim(),
- businessType: queryForm.value.businessType.trim()
+ businessType: queryForm.value.businessType.trim(),
+ areaId: queryForm.value.areaId ? String(queryForm.value.areaId) : null
  })
  queryItems.value = response.data?.items || []
 
@@ -230,13 +291,59 @@ const copyText = async (text, key) => {
  }
 }
 
+// 手动填写的 certInfo 优先于库里查到的；用于打开浏览器与生成 SQL
+const getCertInfo = (item) => {
+ const manual = (manualCertInfo.value[item.account.loginKey] || '').trim()
+ if (manual) {
+ return manual
+ }
+ return item.cert?.certInfo || ''
+}
+
 const canOpenItem = (item) => {
  return Boolean(
  hasSavedBridgeConfig.value &&
  item.account.areaId &&
  item.account.businessType &&
- item.cert?.certInfo
+ getCertInfo(item)
  )
+}
+
+const handleBuildSql = async (item) => {
+ const certInfo = getCertInfo(item)
+ if (!certInfo) {
+ message.warning('请先填写 certInfo')
+ return
+ }
+
+ const key = item.account.loginKey
+ buildingSqlKey.value = key
+ try {
+ const response = await buildManualCertInsert({
+ loginKey: key,
+ certInfo,
+ blxm: item.account.businessType || queryForm.value.businessType,
+ areaCode: currentArea.value?.areaCode || ''
+ })
+ manualSql.value = {
+ ...manualSql.value,
+ [key]: response.data?.sql || ''
+ }
+ message.success('已生成 INSERT SQL')
+ } catch (error) {
+ message.error(error?.message || '生成 SQL 失败')
+ } finally {
+ buildingSqlKey.value = ''
+ }
+}
+
+const copySql = async (item) => {
+ const sql = manualSql.value[item.account.loginKey]
+ if (!sql) {
+ message.warning('请先生成 SQL')
+ return
+ }
+ await copyText(sql, `${item.account.loginKey}-sql`)
 }
 
 const getWebsiteUrlMapping = (item) => {
@@ -341,7 +448,13 @@ const handleSaveMapping = async () => {
  }
 }
 
-const handleOpenDefaultBrowser = async (item, index) => {
+const browserPickerVisible = ref(false)
+const pendingOpen = ref(null)
+
+const targetBrowserLabel = (browserId) =>
+ browserId === SYSTEM_DEFAULT_BROWSER_ID ? '默认浏览器' : browserDisplayName(browserId)
+
+const handleChooseBrowser = (item, index) => {
  if (!canOpenItem(item)) {
  message.warning('请确认插件 ID、area_id、办理类型和 cert_info 均已存在')
  return
@@ -353,21 +466,42 @@ const handleOpenDefaultBrowser = async (item, index) => {
  return
  }
 
+ pendingOpen.value = { item, index }
+ browserPickerVisible.value = true
+}
+
+const confirmChooseBrowser = async (browserId) => {
+ const pending = pendingOpen.value
+ if (!pending || openingKey.value) return
+ const { item, index } = pending
  const key = `${item.account.loginKey}-${index}-open`
  openingKey.value = key
  try {
+ await rememberBrowserSelection(browserId)
  const response = await openDefaultBrowserWithCookies({
  areaId: item.account.areaId,
  businessType: item.account.businessType,
- certInfo: item.cert.certInfo
+ certInfo: getCertInfo(item),
+ browserId: browserTargetId(browserId)
  })
  const written = response.data?.written ?? 0
- message.success(`已打开默认浏览器，写入 ${written} 个 Cookie`)
+ browserPickerVisible.value = false
+ pendingOpen.value = null
+ if (response.data?.notice) {
+ message.warning(response.data.notice)
+ }
+ message.success(`已在${targetBrowserLabel(browserId)}中打开，写入 ${written} 个 Cookie`)
  } catch (error) {
- message.error(error?.message || '默认浏览器打开失败')
+ message.error(error?.message || '选择浏览器打开失败')
  } finally {
  openingKey.value = ''
  }
+}
+
+const handleManageBrowsers = () => {
+ browserPickerVisible.value = false
+ pendingOpen.value = null
+ openSettings('localBrowser')
 }
 
 const handleToggleTheme = () => {
@@ -378,6 +512,10 @@ onMounted(() => {
  loadConfig()
  loadBridgeConfig()
  loadMappings()
+ loadAreas()
+ ensureLocalBrowsersLoaded().catch((error) => {
+  message.error(error?.message || '读取本地浏览器配置失败')
+ })
 })
 </script>
 
@@ -431,7 +569,22 @@ onMounted(() => {
  <span>主体名</span>
  <n-input
  v-model:value="queryForm.mainName"
+ placeholder="支持模糊匹配，如「万达」"
  clearable
+ @keydown.enter.prevent="handleQuery"
+ />
+ </label>
+
+ <label class="field-block">
+ <span>地区</span>
+ <n-select
+ v-model:value="queryForm.areaId"
+ :options="areaOptions"
+ :loading="loadingAreas"
+ @update:show="handleAreaDropdown"
+ placeholder="可选；选了地区则在该地区范围内筛选"
+ clearable
+ filterable
  @keydown.enter.prevent="handleQuery"
  />
  </label>
@@ -448,6 +601,10 @@ onMounted(() => {
  />
  </label>
  </div>
+
+ <n-text depth="3" class="query-hint">
+ 主体名按「包含」匹配，可与地区叠加筛选；只选地区时返回该地区该办理类型下的全部单位（无凭证的会标注「无凭证」）。
+ </n-text>
 
  <div class="panel-actions">
  <n-button
@@ -494,12 +651,12 @@ onMounted(() => {
  <div>
  <h2>浏览器插件</h2>
  <n-text depth="3">
- {{ hasSavedBridgeConfig ? '已保存插件 ID' : '未配置插件 ID' }}
+ {{ hasSavedBridgeConfig ? '插件 ID 已固定' : '插件 ID 未读取' }}
  · {{ mappingCountLabel }}
  </n-text>
  </div>
  <n-tag :type="hasSavedBridgeConfig ? 'success' : 'warning'" size="small">
- {{ hasSavedBridgeConfig ? '可打开' : '待配置' }}
+ {{ hasSavedBridgeConfig ? '可打开' : '待读取' }}
  </n-tag>
  </div>
 
@@ -536,15 +693,18 @@ onMounted(() => {
  <div class="result-item-header">
  <div class="result-title">
  <strong>{{ item.account.companyName || queryForm.mainName }}</strong>
- <n-tag size="small" :type="item.cert ? 'success' : 'warning'">
- {{ item.cert ? 'valid=1' : '无有效 cert' }}
+ <n-tag size="small" :type="item.cert ? 'success' : 'default'">
+ {{ item.cert ? 'valid=1' : '无凭证' }}
+ </n-tag>
+ <n-tag v-if="manualCertInfo[item.account.loginKey]" size="small" type="info">
+ 手动填写
  </n-tag>
  </div>
  <n-button
  secondary
  size="small"
- :disabled="!item.cert?.certInfo"
- @click="copyText(item.cert?.certInfo, `${item.account.loginKey}-cert`)"
+ :disabled="!getCertInfo(item)"
+ @click="copyText(getCertInfo(item), `${item.account.loginKey}-cert`)"
  >
  <template #icon>
  <n-icon>
@@ -569,14 +729,26 @@ onMounted(() => {
  <n-button
  type="primary"
  size="small"
- :disabled="!canOpenItem(item)"
+ :disabled="!canOpenItem(item) || loadingMappings"
  :loading="openingKey === `${item.account.loginKey}-${index}-open`"
- @click="handleOpenDefaultBrowser(item, index)"
+ @click="handleChooseBrowser(item, index)"
  >
  <template #icon>
  <n-icon><OpenOutline /></n-icon>
  </template>
- 默认浏览器打开
+ 选择浏览器打开
+ </n-button>
+ <n-button
+ secondary
+ size="small"
+ :loading="buildingSqlKey === item.account.loginKey"
+ :disabled="!getCertInfo(item)"
+ @click="handleBuildSql(item)"
+ >
+ <template #icon>
+ <n-icon><SaveOutline /></n-icon>
+ </template>
+ 生成 INSERT SQL
  </n-button>
  </div>
 
@@ -598,13 +770,40 @@ onMounted(() => {
  <dd>{{ item.account.areaId || '-' }}</dd>
  </div>
  <div>
+ <dt>纳税人识别号</dt>
+ <dd>{{ item.account.nsrsbh || '-' }}</dd>
+ </div>
+ <div>
  <dt>更新时间</dt>
  <dd>{{ item.cert?.updateTime || '-' }}</dd>
  </div>
  </dl>
 
  <pre v-if="item.cert?.certInfo" class="cert-info">{{ formatCertInfo(item.cert.certInfo) }}</pre>
- <n-empty v-else class="empty-cert" description="未查询到有效 cert_info" />
+ <n-empty v-else class="empty-cert" description="无凭证，可在下方手动填写 certInfo" />
+
+ <div class="manual-block">
+ <div class="manual-header">
+ <span>手动填写 certInfo</span>
+ <n-text depth="3">填写后可用于「选择浏览器打开」与「生成 INSERT SQL」</n-text>
+ </div>
+ <n-input
+ v-model:value="manualCertInfo[item.account.loginKey]"
+ type="textarea"
+ :autosize="{ minRows: 3, maxRows: 10 }"
+ placeholder='粘贴 certInfo 明文 JSON，例如 {"cookies":"[...]"}'
+ class="manual-input"
+ />
+ <div v-if="manualSql[item.account.loginKey]" class="sql-block">
+ <div class="sql-header">
+ <span>INSERT SQL</span>
+ <n-button size="tiny" secondary @click="copySql(item)">
+ {{ copiedKey === `${item.account.loginKey}-sql` ? '已复制' : '复制 SQL' }}
+ </n-button>
+ </div>
+ <pre class="sql-text">{{ manualSql[item.account.loginKey] }}</pre>
+ </div>
+ </div>
  </article>
  </div>
 
@@ -616,6 +815,14 @@ onMounted(() => {
  </section>
  </aside>
  </section>
+
+ <BrowserPickerModal
+ v-model:show="browserPickerVisible"
+ :busy="Boolean(openingKey)"
+ description="将把本次 Cookie 写入所选浏览器并打开目标网站。"
+ @confirm="confirmChooseBrowser"
+ @manage="handleManageBrowsers"
+ />
 
  <n-modal
  v-model:show="mappingModalVisible"
@@ -944,12 +1151,13 @@ n :disabled="index === 0"
 
 .result-item-header {
  display: flex;
+ flex-wrap: wrap;
  align-items: flex-start;
- justify-content: space-between;
- gap: 12px;
+ gap: 10px 8px;
 }
 
 .result-title {
+ width: 100%;
  min-width: 0;
  display: flex;
  align-items: center;
@@ -1005,6 +1213,69 @@ n :disabled="index === 0"
  font-family: var(--font-family-mono, Consolas, monospace);
  font-size: 12px;
  line-height: 1.6;
+ user-select: text;
+}
+
+.query-hint {
+ display: block;
+ margin-top: 10px;
+ font-size: 12px;
+ line-height: 1.5;
+}
+
+.manual-block {
+ margin-top: 12px;
+ display: grid;
+ gap: 8px;
+}
+
+.manual-header {
+ display: flex;
+ align-items: baseline;
+ flex-wrap: wrap;
+ gap: 8px;
+ font-size: 13px;
+ font-weight: 600;
+ color: var(--n-text-color-2, #666666);
+}
+
+.manual-header :deep(.n-text) {
+ font-weight: 400;
+ font-size: 12px;
+}
+
+.manual-input {
+ font-family: var(--font-family-mono, Consolas, monospace);
+}
+
+.sql-block {
+ border: 1px solid var(--n-border-color, #e0e0e6);
+ border-radius: 8px;
+ background-color: var(--n-card-color, #ffffff);
+}
+
+.sql-header {
+ display: flex;
+ align-items: center;
+ justify-content: space-between;
+ padding: 8px 12px;
+ border-bottom: 1px solid var(--n-border-color, #e0e0e6);
+ font-size: 12px;
+ font-weight: 600;
+ color: var(--n-text-color-2, #666666);
+}
+
+.sql-text {
+ max-height: 260px;
+ margin: 0;
+ padding: 12px;
+ overflow: auto;
+ white-space: pre-wrap;
+ overflow-wrap: anywhere;
+ font-family: var(--font-family-mono, Consolas, monospace);
+ font-size: 12px;
+ line-height: 1.6;
+ color: var(--n-text-color-1, #333639);
  user-select: text;
 }
 
@@ -1139,7 +1410,6 @@ n :disabled="index === 0"
  grid-template-columns: 1fr;
  }
 
- .result-item-header,
  .panel-heading-row {
  align-items: flex-start;
  }

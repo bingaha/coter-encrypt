@@ -15,9 +15,10 @@ export const loginYunsheng = () => invokeApi('login_yunsheng')
 export const openBrowserWithUrlCookieHeader = (request) =>
   invokeApi('open_browser_with_url_cookie_header', { request })
 
-/** 用当前 Cookie 打开 shebaorobot */
-export const openYunshengBrowserWithCookies = (cookieHeader) =>
+/** 用当前 Cookie 在指定浏览器（不传/空为系统默认）打开 shebaorobot */
+export const openYunshengBrowserWithCookies = (cookieHeader, browserId = null) =>
   openBrowserWithUrlCookieHeader({
     targetUrl: YUNSHENG_SHEBAOROBOT_URL,
-    cookieHeader: String(cookieHeader || '').trim()
+    cookieHeader: String(cookieHeader || '').trim(),
+    browserId
   })

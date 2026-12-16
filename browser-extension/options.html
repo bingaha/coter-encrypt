@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Robot Cookie Bridge 设置</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 32px 20px;
+      background: #f5f7fa;
+      color: #1f2937;
+    }
+    main {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 28px 32px;
+      background: #fff;
+      border: 1px solid #e5e7eb;
+      border-radius: 14px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, .06);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+    }
+    h2 {
+      margin: 26px 0 8px;
+      font-size: 15px;
+    }
+    p {
+      margin: 0 0 10px;
+      line-height: 1.6;
+      color: #4b5563;
+      font-size: 13px;
+    }
+    code {
+      display: inline-block;
+      padding: 6px 10px;
+      background: #f3f4f6;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 13px;
+      word-break: break-all;
+    }
+    textarea,
+    input {
+      box-sizing: border-box;
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #d1d5db;
+      border-radius: 8px;
+      background: #fff;
+      color: #111827;
+      font: inherit;
+      font-size: 13px;
+    }
+    textarea {
+      min-height: 150px;
+      resize: vertical;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      line-height: 1.6;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: 24px;
+    }
+    button {
+      padding: 9px 18px;
+      border: 0;
+      border-radius: 8px;
+      background: #2563eb;
+      color: #fff;
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #e5e7eb;
+      color: #374151;
+    }
+    #status {
+      font-size: 13px;
+      color: #059669;
+    }
+    #status.error {
+      color: #dc2626;
+    }
+    .note {
+      padding: 10px 12px;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 8px;
+      color: #1e40af;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0f172a; color: #e5e7eb; }
+      main { background: #111827; border-color: #1f2937; box-shadow: none; }
+      p { color: #9ca3af; }
+      code { background: #1f2937; border-color: #374151; }
+      textarea, input { background: #0b1220; border-color: #374151; color: #e5e7eb; }
+      button.secondary { background: #374151; color: #e5e7eb; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Robot Cookie Bridge</h1>
+    <p>这个扩展同时支持两种调用方式：桌面程序经本地 WebSocket 调用，以及浏览器页面直接调用。桌面程序方式不需要在这里配置。</p>
+
+    <h2>固定扩展 ID</h2>
+    <p>扩展 ID 已固定，桌面程序和网页端都使用下面的 ID，不需要再手动复制到桌面应用里。</p>
+    <code id="extensionId">读取中...</code>
+
+    <h2>允许直接调用的网页来源</h2>
+    <p>每行一个来源，必须带协议和端口，例如 <code>https://admin.example.com</code> 或 <code>http://localhost:5173</code>。<br>
+      只有这里列出的网页才能让扩展写 Cookie 并打开目标网站。请只添加你完全信任的页面；该页面具备写入任意目标站 Cookie 的能力。</p>
+    <textarea id="origins" spellcheck="false" placeholder="https://admin.example.com&#10;https://coter.example.com:8443"></textarea>
+
+    <h2>调用令牌（可选）</h2>
+    <p>如果填写，网页调用时必须同时传入相同的 <code>token</code>。它不能替代来源校验，只是多一层门槛。</p>
+    <input id="token" type="password" autocomplete="off" placeholder="留空表示不校验令牌">
+
+    <div class="note">
+      修改后需要重新加载扩展才会对已打开的页面生效。网页端调用示例：<br>
+      <code>RobotCookieBridge.openWithCookies({ targetUrl, cookies, storageItems })</code>
+    </div>
+
+    <div class="actions">
+      <button id="save">保存</button>
+      <button id="reset" class="secondary">恢复默认</button>
+      <span id="status"></span>
+    </div>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

@@ -81,3 +81,6 @@ target/
 
 # Matt skills / local issue tracker — 默认不提交设计文档
 docs/
+
+# Local extension signing key (never commit / never ship in zip)
+.keys/

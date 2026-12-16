@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coter 插件网页直调测试</title>
+  <style>
+    body { font-family: system-ui, "Microsoft YaHei", sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; line-height: 1.6; }
+    h1 { font-size: 20px; }
+    button { padding: 8px 14px; margin: 6px 8px 6px 0; cursor: pointer; }
+    input { padding: 8px 10px; width: 280px; }
+    pre { padding: 12px; background: #f4f5f7; border: 1px solid #e5e7eb; border-radius: 8px; white-space: pre-wrap; word-break: break-all; }
+    .hint { color: #555; font-size: 13px; }
+    .status { font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>Coter 插件网页直调测试</h1>
+  <p class="hint">
+    这个页面必须通过 <code>http://127.0.0.1:8765/</code> 或 <code>http://localhost:8765/</code> 打开，
+    不能直接双击 HTML 文件（<code>file://</code> 不具备扩展消息通道）。
+    不要使用 <code>http://0.0.0.0:8765/</code>：<code>0.0.0.0</code> 是服务端监听地址，不是浏览器访问地址。
+  </p>
+
+  <p>扩展环境：<span id="env" class="status">检测中...</span></p>
+  <p>固定扩展 ID：<code>kiimpmmmlfdnlemajkknpbmhiaaijdjm</code></p>
+
+  <p>
+    调用令牌（如果扩展选项页里配置了才需要填）：
+    <input id="token" type="password" placeholder="留空表示不校验" autocomplete="off">
+  </p>
+
+  <div>
+    <button id="ping">1. 测试扩展连接</button>
+    <button id="open">2. 写 Cookie / 存储并打开目标页</button>
+    <button id="clear">清空日志</button>
+  </div>
+
+  <pre id="log">等待操作...</pre>
+
+  <script>
+    const EXTENSION_ID = 'kiimpmmmlfdnlemajkknpbmhiaaijdjm'
+    const logEl = document.getElementById('log')
+    const envEl = document.getElementById('env')
+    const tokenEl = document.getElementById('token')
+
+    function log(message, data) {
+      const time = new Date().toLocaleTimeString()
+      logEl.textContent = `[${time}] ${message}\n` + (data === undefined ? '' : JSON.stringify(data, null, 2))
+    }
+
+    function hasRuntime() {
+      return typeof chrome !== 'undefined'
+        && chrome.runtime
+        && typeof chrome.runtime.sendMessage === 'function'
+    }
+
+    function send(message) {
+      return new Promise((resolve, reject) => {
+        if (!hasRuntime()) {
+          reject(new Error('当前页面没有 chrome.runtime。请确认扩展已安装并启用，且页面来源已加入扩展选项页。'))
+          return
+        }
+
+        chrome.runtime.sendMessage(EXTENSION_ID, message, (response) => {
+          const runtimeError = chrome.runtime.lastError
+          if (runtimeError) {
+            reject(new Error(runtimeError.message))
+            return
+          }
+          if (!response) {
+            reject(new Error('扩展没有返回结果'))
+            return
+          }
+          resolve(response)
+        })
+      })
+    }
+
+    function token() {
+      return tokenEl.value.trim()
+    }
+
+    async function ping() {
+      log('正在测试扩展连接...')
+      try {
+        const response = await send({ type: 'ping' })
+        log('扩展连接结果', response)
+      } catch (error) {
+        log('扩展连接失败：' + (error?.message || String(error)))
+      }
+    }
+
+    async function openWithCookies() {
+      const targetUrl = new URL('target.html', window.location.href).href
+      const value = `hello-${Date.now()}`
+
+      log('正在请求扩展写 Cookie 并打开：' + targetUrl)
+      try {
+        const response = await send({
+          type: 'openWithCookies',
+          targetUrl,
+          cookies: [
+            {
+              name: 'COTER_TEST',
+              value,
+              domain: window.location.hostname,
+              path: '/',
+              secure: false,
+              httpOnly: false
+            }
+          ],
+          storageItems: [
+            { storage: 'sessionStorage', key: 'COTER_TEST_SESSION', value: 'session-ok' },
+            { storage: 'localStorage', key: 'COTER_TEST_LOCAL', value: 'local-ok' }
+          ],
+          token: token()
+        })
+        log('扩展返回结果', response)
+      } catch (error) {
+        log('调用失败：' + (error?.message || String(error)))
+      }
+    }
+
+    if (hasRuntime()) {
+      envEl.textContent = '已检测到 chrome.runtime，可以测试'
+      envEl.style.color = '#15803d'
+    } else {
+      envEl.textContent = '没有 chrome.runtime：扩展未安装/未启用，或当前来源未授权'
+      envEl.style.color = '#b91c1c'
+    }
+
+    document.getElementById('ping').addEventListener('click', ping)
+    document.getElementById('open').addEventListener('click', openWithCookies)
+    document.getElementById('clear').addEventListener('click', () => {
+      logEl.textContent = '等待操作...'
+    })
+  </script>
+</body>
+</html>

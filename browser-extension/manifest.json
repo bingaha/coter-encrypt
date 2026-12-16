@@ -1,32 +1,45 @@
 {
- "manifest_version": 3,
- "name": "Coter Cookie Bridge",
- "version": "0.2.13",
- "description": "Bridge CoterEncrypt desktop cookie open requests to the browser.",
- "minimum_chrome_version": "116",
- "permissions": [
- "cookies",
- "tabs",
- "scripting"
- ],
- "host_permissions": [
- "<all_urls>"
- ],
- "background": {
- "service_worker": "background.js"
- },
- "content_scripts": [
- {
- "matches": [
- "http://127.0.0.1/*"
- ],
- "js": [
- "content-script.js"
- ],
- "run_at": "document_idle"
- }
- ],
- "action": {
- "default_title": "Coter Cookie Bridge"
- }
+  "manifest_version": 3,
+  "name": "Robot Cookie Bridge",
+  "version": "0.3.2",
+  "description": "Write cookies and storage values, then open the target page.",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtLgWter3PPtmEAFjaoFVB0UiiEIczTUAd/C3OoZITGCTZ9VZwVDnxlLTaiSMjIwTTI6/GlgXEgRxFYIkz/zl6cHmVxFHx/qss4s8uIr+FJrxUaZm5MUZ8FgOlJm4U7Klwo1C0l7NkhQ0B8+JY2J9QF2FB727HT1Dy1s7Y8u0Jl2eOIp+QxpJo44xsjt8lRJjK6Qv7sC1CtJ1wsqNetYbsJqBHw49MQObYcs8TGRJFDmJxSdXA37whZJvm0DHuf39tqiz8QCfE0Uq6T/maOQCeFPFT6R1AkdhMhQ7wL2BlU34l0SbWXURf4xA91mJPAc1MAvHeI0Xi8+EfwAY4VoOFwIDAQAB",
+  "permissions": [
+    "cookies",
+    "tabs",
+    "scripting",
+    "storage",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "content-script.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "externally_connectable": {
+    "matches": [
+      "http://*/*",
+      "https://*/*"
+    ]
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "action": {
+    "default_title": "Robot Cookie Bridge"
+  }
 }

@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 extension_dir="$repo_root/browser-extension"
 output_dir="$repo_root/dist"
-zip_path="$output_dir/coter-cookie-bridge.zip"
+zip_path="$output_dir/robot-cookie-bridge.zip"
 
 if [[ ! -d "$extension_dir" ]]; then
   echo "Extension directory not found: $extension_dir" >&2
