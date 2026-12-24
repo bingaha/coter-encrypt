@@ -675,10 +675,11 @@ dependencies = [
 
 [[package]]
 name = "coter-encrypt-desktop"
-version = "0.2.14"
+version = "0.2.18"
 dependencies = [
  "aes",
  "base64 0.22.1",
+ "blowfish",
  "chrono",
  "coter-core",
  "crc32fast",

@@ -10,6 +10,7 @@ import {
 import { computed, inject, onMounted, ref, watch } from 'vue'
 import {
  NButton,
+ NCheckbox,
  NEmpty,
  NIcon,
  NInput,
@@ -22,6 +23,7 @@ import {
 } from 'naive-ui'
 import {
  ArrowBackOutline,
+ ArrowUpOutline,
  ClipboardOutline,
  CopyOutline,
  KeyOutline,
@@ -34,15 +36,22 @@ import {
 import { useConfigStore } from '@/store'
 import {
  buildManualCertInsert,
+ inspectLocalCertFile,
  listCertQueryAreas,
  loadBrowserBridgeConfig,
  loadWebsiteUrlMappings,
+ openDefaultBrowserWithAgent,
  openDefaultBrowserWithCookies,
  queryCertInfo,
+ saveLocalCertFile,
  saveWebsiteUrlMapping
 } from '@/api/certQuery'
 import { useMysqlDatasourceConfig } from '@/composables/useMysqlDatasourceConfig'
 import { useAppSettings } from '@/composables/useAppSettings'
+import {
+ localCertSaveTarget,
+ localCertSaveTargetOptions
+} from '@/composables/localCertSave'
 
 const configStore = useConfigStore()
 const message = useMessage()
@@ -93,10 +102,19 @@ const loadingAreas = ref(false)
 const querying = ref(false)
 const queryItems = ref([])
 const copiedKey = ref('')
+const resultScrollRef = ref(null)
+const showBackToTop = ref(false)
 // 每条结果手动填写的 certInfo（key 为 loginKey）
 const manualCertInfo = ref({})
 const manualSql = ref({})
 const buildingSqlKey = ref('')
+const saveLocalVisible = ref(false)
+const saveLocalItem = ref(null)
+const saveLocalStatus = ref(null)
+const saveLocalLoading = ref(false)
+const saveLocalSaving = ref(false)
+const saveLocalError = ref('')
+const saveLocalOverwriteConfirmed = ref(false)
 
 const businessTypeOptions = [
  '公积金',
@@ -250,7 +268,11 @@ const handleQuery = async () => {
  businessType: queryForm.value.businessType.trim(),
  areaId: queryForm.value.areaId ? String(queryForm.value.areaId) : null
  })
- queryItems.value = response.data?.items || []
+ const items = response.data?.items || []
+ items.sort((a, b) => Number(Boolean(b.cert)) - Number(Boolean(a.cert)))
+ queryItems.value = items
+ showBackToTop.value = false
+ resultScrollRef.value?.scrollTo({ top: 0 })
 
  if (queryItems.value.length === 0) {
  message.info('未查询到账号记录')
@@ -300,6 +322,103 @@ const getCertInfo = (item) => {
  return item.cert?.certInfo || ''
 }
 
+const resolveItemAreaCode = (item) => {
+ const direct = String(item?.account?.areaCode || '').trim()
+ if (direct) {
+ return direct
+ }
+ const areaId = String(item?.account?.areaId || '').trim()
+ if (!areaId) {
+ return ''
+ }
+ const matched = areaOptions.value.find(option => String(option.value) === areaId)
+ return String(matched?.areaCode || '').trim()
+}
+
+const resolveItemBusinessType = (item) => {
+ return String(item?.account?.businessType || queryForm.value.businessType || '').trim()
+}
+
+let saveLocalInspectRequest = 0
+const refreshSaveLocalStatus = async () => {
+ const item = saveLocalItem.value
+ if (!item) return
+ const request = ++saveLocalInspectRequest
+ saveLocalLoading.value = true
+ saveLocalError.value = ''
+ saveLocalOverwriteConfirmed.value = false
+ try {
+ const response = await inspectLocalCertFile({
+ target: localCertSaveTarget.value,
+ areaCode: resolveItemAreaCode(item),
+ businessType: resolveItemBusinessType(item)
+ })
+ if (request !== saveLocalInspectRequest) return
+ saveLocalStatus.value = response.data
+ } catch (error) {
+ if (request !== saveLocalInspectRequest) return
+ saveLocalStatus.value = null
+ saveLocalError.value = error?.message || '读取本地凭证文件信息失败'
+ } finally {
+ if (request === saveLocalInspectRequest) {
+ saveLocalLoading.value = false
+ }
+ }
+}
+
+const openSaveLocalModal = async (item) => {
+ if (!getCertInfo(item)) {
+ message.warning('请先填写 certInfo')
+ return
+ }
+ if (!resolveItemAreaCode(item)) {
+ message.warning('当前账号缺少地区编码，无法生成凭证文件名')
+ return
+ }
+ if (!resolveItemBusinessType(item)) {
+ message.warning('当前账号缺少办理类型，无法生成凭证文件名')
+ return
+ }
+ saveLocalItem.value = item
+ saveLocalStatus.value = null
+ saveLocalError.value = ''
+ saveLocalOverwriteConfirmed.value = false
+ saveLocalVisible.value = true
+ await refreshSaveLocalStatus()
+}
+
+const handleConfirmSaveLocal = async () => {
+ const item = saveLocalItem.value
+ if (!item || saveLocalSaving.value) return
+ if (saveLocalStatus.value?.exists && !saveLocalOverwriteConfirmed.value) {
+ message.warning('请先确认覆盖已有文件')
+ return
+ }
+ saveLocalSaving.value = true
+ try {
+ const response = await saveLocalCertFile({
+ target: localCertSaveTarget.value,
+ areaCode: resolveItemAreaCode(item),
+ businessType: resolveItemBusinessType(item),
+ certInfo: getCertInfo(item),
+ overwrite: Boolean(saveLocalOverwriteConfirmed.value)
+ })
+ saveLocalStatus.value = response.data
+ saveLocalVisible.value = false
+ message.success(`已保存到本地：${response.data.filePath}`)
+ } catch (error) {
+ message.error(error?.message || '保存到本地失败')
+ } finally {
+ saveLocalSaving.value = false
+ }
+}
+
+watch(localCertSaveTarget, () => {
+ if (saveLocalVisible.value) {
+ refreshSaveLocalStatus()
+ }
+})
+
 const canOpenItem = (item) => {
  return Boolean(
  hasSavedBridgeConfig.value &&
@@ -307,6 +426,24 @@ const canOpenItem = (item) => {
  item.account.businessType &&
  getCertInfo(item)
  )
+}
+
+const canAgentOpenItem = (item) => {
+ return Boolean(
+ hasSavedBridgeConfig.value &&
+ item.account.id &&
+ item.account.areaId &&
+ item.account.businessType
+ )
+}
+
+const handleResultScroll = (event) => {
+ showBackToTop.value = (event.target?.scrollTop || 0) > 300
+}
+
+const scrollResultToTop = () => {
+ resultScrollRef.value?.scrollTo({ top: 0, behavior: 'smooth' })
+ showBackToTop.value = false
 }
 
 const handleBuildSql = async (item) => {
@@ -466,23 +603,55 @@ const handleChooseBrowser = (item, index) => {
  return
  }
 
- pendingOpen.value = { item, index }
+ pendingOpen.value = { item, index, mode: 'local' }
  browserPickerVisible.value = true
 }
+
+const handleChooseAgentBrowser = (item, index) => {
+ if (!canAgentOpenItem(item)) {
+ message.warning('请确认插件 ID、area_id、办理类型和网站账号 ID 均已存在')
+ return
+ }
+
+ if (!hasWebsiteUrlMapping(item)) {
+ message.warning('请先配置网站地址')
+ openMappingModal(item)
+ return
+ }
+
+ pendingOpen.value = { item, index, mode: 'agent' }
+ browserPickerVisible.value = true
+}
+
+const browserPickerDescription = computed(() => {
+ if (pendingOpen.value?.mode === 'agent') {
+ return '将通过智能体查询登录凭证，并用本机网站配置覆盖后写入所选浏览器并打开目标网站。'
+ }
+ return '将把本次 Cookie 写入所选浏览器并打开目标网站。'
+})
 
 const confirmChooseBrowser = async (browserId) => {
  const pending = pendingOpen.value
  if (!pending || openingKey.value) return
- const { item, index } = pending
- const key = `${item.account.loginKey}-${index}-open`
+ const { item, index, mode } = pending
+ const isAgent = mode === 'agent'
+ const key = `${item.account.loginKey}-${index}-${isAgent ? 'agent-open' : 'open'}`
  openingKey.value = key
  try {
  await rememberBrowserSelection(browserId)
- const response = await openDefaultBrowserWithCookies({
- areaId: item.account.areaId,
- businessType: item.account.businessType,
- certInfo: getCertInfo(item),
- browserId: browserTargetId(browserId)
+ const response = isAgent
+ ? await openDefaultBrowserWithAgent({
+   websiteAccountId: String(item.account.id || ''),
+   areaId: item.account.areaId || '',
+   businessType: item.account.businessType || '',
+   certInfo: getCertInfo(item),
+   browserId: browserTargetId(browserId)
+ })
+ : await openDefaultBrowserWithCookies({
+   areaId: item.account.areaId,
+   businessType: item.account.businessType,
+   certInfo: getCertInfo(item),
+   browserId: browserTargetId(browserId)
  })
  const written = response.data?.written ?? 0
  browserPickerVisible.value = false
@@ -492,7 +661,7 @@ const confirmChooseBrowser = async (browserId) => {
  }
  message.success(`已在${targetBrowserLabel(browserId)}中打开，写入 ${written} 个 Cookie`)
  } catch (error) {
- message.error(error?.message || '选择浏览器打开失败')
+ message.error(error?.message || (isAgent ? '通过智能体打开失败' : '选择浏览器打开失败'))
  } finally {
  openingKey.value = ''
  }
@@ -585,7 +754,6 @@ onMounted(() => {
  placeholder="可选；选了地区则在该地区范围内筛选"
  clearable
  filterable
- @keydown.enter.prevent="handleQuery"
  />
  </label>
 
@@ -597,7 +765,6 @@ onMounted(() => {
  placeholder="请选择办理类型"
  clearable
  filterable
- @keydown.enter.prevent="handleQuery"
  />
  </label>
  </div>
@@ -676,6 +843,11 @@ onMounted(() => {
  </div>
 
  <aside class="result-area">
+ <div
+ ref="resultScrollRef"
+ class="result-scroll"
+ @scroll.passive="handleResultScroll"
+ >
  <section class="panel result-panel">
  <div class="panel-heading panel-heading-row">
  <div>
@@ -719,6 +891,17 @@ onMounted(() => {
  <n-button
  secondary
  size="small"
+ :disabled="!getCertInfo(item)"
+ @click="openSaveLocalModal(item)"
+ >
+ <template #icon>
+ <n-icon><SaveOutline /></n-icon>
+ </template>
+ 保存到本地
+ </n-button>
+ <n-button
+ secondary
+ size="small"
  @click="openMappingModal(item)"
  >
  <template #icon>
@@ -737,6 +920,18 @@ onMounted(() => {
  <n-icon><OpenOutline /></n-icon>
  </template>
  选择浏览器打开
+ </n-button>
+ <n-button
+ secondary
+ size="small"
+ :disabled="!canAgentOpenItem(item) || loadingMappings"
+ :loading="openingKey === `${item.account.loginKey}-${index}-agent-open`"
+ @click="handleChooseAgentBrowser(item, index)"
+ >
+ <template #icon>
+ <n-icon><OpenOutline /></n-icon>
+ </template>
+ 通过智能体打开
  </n-button>
  <n-button
  secondary
@@ -785,7 +980,7 @@ onMounted(() => {
  <div class="manual-block">
  <div class="manual-header">
  <span>手动填写 certInfo</span>
- <n-text depth="3">填写后可用于「选择浏览器打开」与「生成 INSERT SQL」</n-text>
+ <n-text depth="3">填写后可用于打开网厅与「生成 INSERT SQL」</n-text>
  </div>
  <n-input
  v-model:value="manualCertInfo[item.account.loginKey]"
@@ -813,13 +1008,27 @@ onMounted(() => {
  :description="querying ? '查询中' : '暂无结果'"
  />
  </section>
+ </div>
+ <n-button
+ v-if="showBackToTop"
+ class="back-to-top"
+ type="primary"
+ secondary
+ size="small"
+ @click="scrollResultToTop"
+ >
+ <template #icon>
+ <n-icon><ArrowUpOutline /></n-icon>
+ </template>
+ 回到顶部
+ </n-button>
  </aside>
  </section>
 
  <BrowserPickerModal
  v-model:show="browserPickerVisible"
  :busy="Boolean(openingKey)"
- description="将把本次 Cookie 写入所选浏览器并打开目标网站。"
+ :description="browserPickerDescription"
  @confirm="confirmChooseBrowser"
  @manage="handleManageBrowsers"
  />
@@ -898,7 +1107,7 @@ onMounted(() => {
  <n-button
  size="small"
  quaternary
-n :disabled="index === 0"
+ :disabled="index === 0"
  @click="moveStorageRule(index, -1)"
  >
  ↑
@@ -965,6 +1174,73 @@ n :disabled="index === 0"
  保存
  </n-button>
  </div>
+ </div>
+ </n-modal>
+
+ <n-modal
+ v-model:show="saveLocalVisible"
+ preset="card"
+ title="保存到本地"
+ style="width: min(560px, calc(100vw - 32px))"
+ >
+ <div class="save-local-form">
+ <div class="save-local-summary">
+ <div>
+ <span>主体</span>
+ <strong>{{ saveLocalItem?.account.companyName || saveLocalItem?.account.loginKey || '-' }}</strong>
+ </div>
+ <div>
+ <span>文件名</span>
+ <code>{{ saveLocalStatus?.fileName || '-' }}</code>
+ </div>
+ <div>
+ <span>保存目录</span>
+ <code>{{ saveLocalStatus?.directory || '-' }}</code>
+ </div>
+ </div>
+
+ <label class="field-block">
+ <span>保存位置</span>
+ <n-select
+ v-model:value="localCertSaveTarget"
+ :options="localCertSaveTargetOptions"
+ :disabled="saveLocalSaving"
+ />
+ </label>
+
+ <div v-if="saveLocalLoading" class="save-local-hint">
+ 正在检查本地文件...
+ </div>
+ <div v-else-if="saveLocalError" class="save-local-error">
+ {{ saveLocalError }}
+ </div>
+ <template v-else-if="saveLocalStatus">
+ <div v-if="saveLocalStatus.exists" class="save-local-exists">
+ <div class="save-local-exists-title">本地已存在同名文件</div>
+ <div>最后修改时间：{{ saveLocalStatus.modifiedAt || '未知' }}</div>
+ <div class="save-local-path">{{ saveLocalStatus.filePath }}</div>
+ <n-checkbox v-model:checked="saveLocalOverwriteConfirmed">
+ 确认覆盖已有文件
+ </n-checkbox>
+ </div>
+ <div v-else class="save-local-hint">
+ 本地暂无同名文件，可直接保存。
+ </div>
+ </template>
+ </div>
+
+ <div class="modal-actions">
+ <n-button @click="saveLocalVisible = false">
+ 取消
+ </n-button>
+ <n-button
+ type="primary"
+ :loading="saveLocalSaving"
+ :disabled="saveLocalLoading || Boolean(saveLocalError) || !saveLocalStatus || (saveLocalStatus.exists && !saveLocalOverwriteConfirmed)"
+ @click="handleConfirmSaveLocal"
+ >
+ {{ saveLocalStatus?.exists ? '覆盖保存' : '保存' }}
+ </n-button>
  </div>
  </n-modal>
  </main>
@@ -1042,25 +1318,47 @@ n :disabled="index === 0"
 .page-shell {
  width: min(1240px, calc(100vw - 48px));
  margin: 0 auto;
- padding: 32px 0;
+ padding: 24px 0;
  flex: 1;
  min-height: 0;
- overflow-y: auto;
- overflow-x: hidden;
+ overflow: hidden;
  display: grid;
  grid-template-columns: minmax(360px, 440px) minmax(0, 1fr);
  gap: 18px;
- align-items: start;
+ align-items: stretch;
 }
 
 .form-area {
  min-width: 0;
+ min-height: 0;
  display: grid;
+ align-content: start;
  gap: 18px;
+ overflow-y: auto;
+ padding-right: 6px;
 }
 
 .result-area {
  min-width: 0;
+ min-height: 0;
+ position: relative;
+ display: flex;
+ flex-direction: column;
+}
+
+.result-scroll {
+ flex: 1;
+ min-height: 0;
+ overflow-y: auto;
+ padding-right: 6px;
+}
+
+.back-to-top {
+ position: absolute;
+ right: 24px;
+ bottom: 20px;
+ z-index: 5;
+ box-shadow: var(--shadow-sm, 0 4px 12px rgba(0, 0, 0, 0.12));
 }
 
 .panel {
@@ -1301,6 +1599,70 @@ n :disabled="index === 0"
  gap: 14px;
 }
 
+.save-local-form {
+ display: grid;
+ gap: 14px;
+}
+
+.save-local-summary {
+ display: grid;
+ gap: 8px;
+ padding: 12px;
+ border: 1px solid var(--n-border-color, #e0e0e6);
+ border-radius: 8px;
+ font-size: 13px;
+}
+
+.save-local-summary > div {
+ min-width: 0;
+ display: flex;
+ gap: 10px;
+}
+
+.save-local-summary span {
+ flex: none;
+ width: 64px;
+ color: var(--n-text-color-3, #999999);
+}
+
+.save-local-summary strong,
+.save-local-summary code {
+ min-width: 0;
+ overflow-wrap: anywhere;
+}
+
+.save-local-hint {
+ font-size: 13px;
+ color: var(--n-text-color-3, #999999);
+}
+
+.save-local-error {
+ font-size: 13px;
+ color: var(--n-error-color, #d03050);
+}
+
+.save-local-exists {
+ display: grid;
+ gap: 8px;
+ padding: 12px;
+ border: 1px solid var(--n-warning-color, #f0a020);
+ border-radius: 8px;
+ background-color: rgba(240, 160, 32, 0.08);
+ font-size: 13px;
+}
+
+.save-local-exists-title {
+ font-weight: 600;
+ color: var(--n-warning-color, #f0a020);
+}
+
+.save-local-path {
+ overflow-wrap: anywhere;
+ font-family: var(--font-family-mono, Consolas, monospace);
+ font-size: 12px;
+ color: var(--n-text-color-2, #666666);
+}
+
 .modal-actions {
  display: flex;
  justify-content: flex-end;
@@ -1374,6 +1736,16 @@ n :disabled="index === 0"
 @media (max-width: 960px) {
  .page-shell {
  grid-template-columns: 1fr;
+ grid-template-rows: auto minmax(0, 1fr);
+ }
+
+ .form-area {
+ overflow-y: visible;
+ padding-right: 0;
+ }
+
+ .result-scroll {
+ padding-right: 0;
  }
 }
 

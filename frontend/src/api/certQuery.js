@@ -48,6 +48,18 @@ export const openDefaultBrowserWithCookies = (request) => {
  return invokeApi('open_default_browser_with_cookies', { request })
 }
 
+export const openDefaultBrowserWithAgent = (request) => {
+ return invokeApi('open_default_browser_with_agent', { request })
+}
+
+export const inspectLocalCertFile = (request) => {
+ return invokeApi('inspect_local_cert_file', { request })
+}
+
+export const saveLocalCertFile = (request) => {
+ return invokeApi('save_local_cert_file', { request })
+}
+
 export const openBrowserWithUrlCookieHeader = (request) => {
  return invokeApi('open_browser_with_url_cookie_header', { request })
 }

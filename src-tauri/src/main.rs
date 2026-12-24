@@ -2,6 +2,7 @@
 
 mod browser_bridge;
 mod local_browser;
+mod local_cert_save;
 mod cert_info_decrypt;
 mod cert_info_sql;
 mod cert_query;
@@ -154,6 +155,20 @@ async fn query_robot_task_feedback_data(
 }
 
 #[tauri::command]
+fn inspect_local_cert_file(
+    request: local_cert_save::LocalCertTargetRequest,
+) -> Result<local_cert_save::LocalCertFileStatus, String> {
+    local_cert_save::inspect_local_cert_file(request)
+}
+
+#[tauri::command]
+fn save_local_cert_file(
+    request: local_cert_save::SaveLocalCertRequest,
+) -> Result<local_cert_save::LocalCertFileStatus, String> {
+    local_cert_save::save_local_cert_file(request)
+}
+
+#[tauri::command]
 fn load_browser_bridge_config() -> Result<browser_bridge::BrowserBridgeConfig, String> {
     browser_bridge::load_browser_bridge_config()
 }
@@ -196,6 +211,15 @@ async fn open_browser_with_url_cookie_header(
     request: browser_bridge::OpenUrlWithCookieHeaderRequest,
 ) -> Result<browser_bridge::OpenWithCookiesResponse, String> {
     browser_bridge::open_browser_with_url_cookie_header(app, request).await
+}
+
+/// 通过智能体查询登录凭证并用所选浏览器打开网厅。
+#[tauri::command]
+async fn open_default_browser_with_agent(
+    app: tauri::AppHandle,
+    request: browser_bridge::OpenWithAgentRequest,
+) -> Result<browser_bridge::OpenWithCookiesResponse, String> {
+    browser_bridge::open_default_browser_with_agent(app, request).await
 }
 
 #[tauri::command]
@@ -534,12 +558,15 @@ fn main() {
             list_cert_query_areas,
             build_manual_cert_insert,
             query_robot_task_feedback_data,
+            inspect_local_cert_file,
+            save_local_cert_file,
             load_browser_bridge_config,
             save_browser_bridge_config,
             load_website_url_mappings,
             save_website_url_mapping,
             open_app_config_dir,
             open_default_browser_with_cookies,
+            open_default_browser_with_agent,
             open_browser_with_url_cookie_header,
             detect_oss_keys,
             transfer_oss_text,

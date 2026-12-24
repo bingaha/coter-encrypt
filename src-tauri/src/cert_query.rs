@@ -113,6 +113,8 @@ pub struct CertQueryAccount {
  pub business_type: Option<String>,
  pub dwbh: Option<String>,
  pub area_id: Option<String>,
+ /// 地区编码（robot_template.area_code，拼音），用于生成本地凭证文件名
+ pub area_code: Option<String>,
  /// 纳税人识别号，生成 INSERT 时为方便核对一并返回
  pub nsrsbh: Option<String>,
 }
@@ -375,10 +377,12 @@ async fn query_accounts(
  rw.blxm AS business_type,
  rwa.dwbh,
  CAST(rw.area_id AS CHAR) AS area_id,
+ COALESCE(rt.area_code, '') AS area_code,
  CAST(ra.nsrsbh AS CHAR) AS nsrsbh
  FROM robot_website_account rwa
  JOIN robot_account ra ON rwa.account_id = ra.id
  JOIN robot_website rw ON rwa.website_id = rw.id
+ LEFT JOIN robot_template rt ON rt.area_id = rw.area_id
  WHERE rw.blxm = ?{main_clause}{area_clause}
  AND rwa.valid = 1
  AND ra.status = 1
@@ -415,6 +419,7 @@ async fn query_accounts(
  business_type: row.try_get("business_type").unwrap_or(None),
  dwbh: row.try_get("dwbh").unwrap_or(None),
  area_id: row.try_get("area_id").unwrap_or(None),
+ area_code: row.try_get("area_code").unwrap_or(None),
  nsrsbh: row.try_get("nsrsbh").unwrap_or(None),
  })
  })

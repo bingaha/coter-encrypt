@@ -4,9 +4,16 @@ use directories::ProjectDirs;
 use futures_util::{SinkExt, StreamExt};
 use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use blowfish::{
+ cipher::{BlockEncrypt, KeyInit},
+ Blowfish,
+};
+use serde_json::{json, Value};
 use tauri_plugin_opener::OpenerExt;
+use crate::http_client;
 use crate::local_browser;
+use crate::yunsheng_auth;
 use tokio::{
  io::{AsyncReadExt, AsyncWriteExt},
  net::{TcpListener, TcpStream},
@@ -22,6 +29,9 @@ const PLUGIN_CONFIG_FILE_NAME: &str = "browser-bridge.json";
 const URL_MAPPINGS_FILE_NAME: &str = "website-url-mappings.json";
 const BRIDGE_TIMEOUT_SECONDS: u64 = 30;
 const HTTP_REQUEST_LIMIT_BYTES: usize = 8192;
+const AGENT_OPEN_API_BASE: &str = "https://gateway.yunsheng.cn/robot-api";
+const AGENT_OPEN_WEBSITE_HALL_PATH: &str = "/boss/robotWebsite/openWebsiteHall";
+const ID_ENCRYPTER_SALT: &[u8] = b"FZvIAvgfQRfKKzFjHi_hndypTFCSWVRl";
 
 /// 插件 manifest 中 `key` 固定后生成的扩展 ID。
 /// 桌面程序、网页端和插件三处必须使用同一个 ID。
@@ -61,7 +71,7 @@ pub struct StorageSource {
  pub value: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageItem {
  pub storage: String,
@@ -77,6 +87,31 @@ pub struct OpenWithCookiesRequest {
  pub cert_info: String,
  #[serde(default)]
  pub browser_id: Option<String>,
+}
+
+/// 通过智能体查询登录凭证打开网厅；本机网站配置优先覆盖智能体返回的内容。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWithAgentRequest {
+ pub website_account_id: String,
+ #[serde(default)]
+ pub area_id: String,
+ #[serde(default)]
+ pub business_type: String,
+ #[serde(default)]
+ pub cert_info: String,
+ #[serde(default)]
+ pub browser_id: Option<String>,
+}
+
+/// 智能体打开网厅接口返回的数据。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentOpenWebsiteHallData {
+ #[serde(default)]
+ cookies: Option<Vec<BridgeCookie>>,
+ #[serde(default)]
+ storage_items: Option<Vec<StorageItem>>,
 }
 
 /// 直接指定目标 URL + Cookie 请求头字符串（供云生设置等场景，不走 area_id 映射）。
@@ -259,6 +294,113 @@ pub async fn open_default_browser_with_cookies(
  request_browser_id(request.browser_id.as_deref()),
  )
  .await
+}
+
+/// 通过智能体接口查询登录凭证并打开网厅。
+///
+/// 智能体返回登录地址、Cookie 和存储项；本机网站映射存在时，登录地址和存储规则优先覆盖智能体返回内容。
+pub async fn open_default_browser_with_agent(
+ app: tauri::AppHandle,
+ request: OpenWithAgentRequest,
+) -> Result<OpenWithCookiesResponse, String> {
+ let account_id_text = request.website_account_id.trim();
+ if account_id_text.is_empty() {
+  return Err("网站账号 ID 为空，无法通过智能体打开".to_string());
+ }
+ let account_id = account_id_text
+  .parse::<i64>()
+  .map_err(|_| "网站账号 ID 格式不正确，无法通过智能体打开".to_string())?;
+
+ // 打开地址和存储规则必须来自本机配置；本机未配置时直接报错，不使用智能体返回的网站配置。
+ let mapping = find_mapping(&request.area_id, &request.business_type)?;
+ let target_url = mapping.url.trim().to_string();
+ let agent = query_agent_open_payload(Some(&app), account_id).await?;
+ let cookies = agent
+  .cookies
+  .unwrap_or_default()
+  .into_iter()
+  .map(normalize_cookie)
+  .collect::<Result<Vec<_>, _>>()?;
+ let mut storage_items = agent.storage_items.unwrap_or_default();
+ if let Some(rules) = mapping.storage_rules.as_deref() {
+  let local_items = resolve_storage_items(&request.cert_info, Some(rules))?;
+  storage_items = overlay_storage_items(storage_items, local_items);
+ }
+
+ if target_url.is_empty() {
+  return Err("本机配置的网站地址为空，无法通过智能体打开".to_string());
+ }
+ let parsed = Url::parse(&target_url).map_err(|error| format!("登录地址不合法: {error}"))?;
+ if !matches!(parsed.scheme(), "http" | "https") {
+  return Err("登录地址只支持 http/https".to_string());
+ }
+ if cookies.is_empty() && storage_items.is_empty() {
+  return Err("未获取到可写入浏览器的登录信息".to_string());
+ }
+
+ open_browser_bridge(
+  app,
+  target_url,
+  cookies,
+  storage_items,
+  request_browser_id(request.browser_id.as_deref()),
+ )
+ .await
+}
+
+/// 将网站账号数字编号加密为智能体接口要求的编号字符串。
+fn encode_agent_id(id: i64) -> Result<String, String> {
+ let cipher: Blowfish = Blowfish::new_from_slice(ID_ENCRYPTER_SALT)
+  .map_err(|error| format!("初始化编号加密失败: {error}"))?;
+ let mut block: blowfish::cipher::Block<Blowfish> = Default::default();
+ block.copy_from_slice(&id.to_be_bytes());
+ cipher.encrypt_block(&mut block);
+ let encoded = BASE64_STANDARD.encode(block);
+ Ok(encoded
+  .trim_end_matches('=')
+  .replace('+', "-")
+  .replace('/', "_"))
+}
+
+/// 按网站账号编号向智能体查询打开网厅所需的登录信息。
+async fn query_agent_open_payload(
+ app: Option<&tauri::AppHandle>,
+ website_account_id: i64,
+) -> Result<AgentOpenWebsiteHallData, String> {
+ let proxy = http_client::load_http_proxy_config().unwrap_or_default();
+ let client = yunsheng_auth::build_yunsheng_http_client(&proxy)?;
+ let url = format!("{AGENT_OPEN_API_BASE}{AGENT_OPEN_WEBSITE_HALL_PATH}");
+ let body = json!({ "id": encode_agent_id(website_account_id)? });
+
+ let response = yunsheng_auth::with_auth_retry(app, |cookies| {
+  let client = client.clone();
+  let url = url.clone();
+  let body = body.clone();
+  async move {
+   let builder = client.post(&url).json(&body);
+   let builder = yunsheng_auth::apply_auth_headers(builder, &cookies);
+   let response = builder
+    .send()
+    .await
+    .map_err(|error| format!("请求智能体接口失败: {error}"))?;
+   let status = response.status().as_u16();
+   let text = response
+    .text()
+    .await
+    .map_err(|error| format!("读取智能体接口响应失败: {error}"))?;
+   let parsed: Value =
+    serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+   Ok((status, parsed))
+  }
+ })
+ .await?;
+
+ let data = response
+  .get("data")
+  .filter(|value| !value.is_null())
+  .ok_or_else(|| "智能体未返回打开网厅的数据".to_string())?;
+ serde_json::from_value::<AgentOpenWebsiteHallData>(data.clone())
+  .map_err(|error| format!("解析智能体返回的打开网厅数据失败: {error}"))
 }
 
 /// 用 Cookie 请求头字符串桥接打开指定 URL（不依赖 area_id 网站映射）。
@@ -660,6 +802,22 @@ fn find_mapping(area_id: &str, business_type: &str) -> Result<WebsiteUrlMapping,
  .ok_or_else(|| format!("未配置网站地址映射: area_id={area_id}, 办理类型={business_type}"))
 }
 
+/// 按存储类型和键名用本机配置覆盖智能体返回的存储项，新键追加到末尾。
+fn overlay_storage_items(base: Vec<StorageItem>, overrides: Vec<StorageItem>) -> Vec<StorageItem> {
+ let mut result = base;
+ for item in overrides {
+  if let Some(existing) = result
+   .iter_mut()
+   .find(|current| current.storage == item.storage && current.key == item.key)
+  {
+   *existing = item;
+  } else {
+   result.push(item);
+  }
+ }
+ result
+}
+
 /// assistant_cert.cert_info 已改为 cert_info_enc 加密存储时，查询返回的是 Base64 密文而非 JSON，
 /// 下游解析会报“不是合法 JSON”。这里给出一句可操作的提示，避免用户误以为是数据缺失。
 fn cert_info_enc_hint(cert_info: &str) -> String {
@@ -945,11 +1103,17 @@ fn resolve_storage_items(
 
 #[cfg(test)]
 mod tests {
-    use super::{cookies_from_header, extract_cookies, validate_extension_id};
+    use super::{cookies_from_header, encode_agent_id, extract_cookies, validate_extension_id};
 
     #[test]
     fn fixed_extension_id_is_valid() {
         assert!(validate_extension_id(super::FIXED_BROWSER_EXTENSION_ID).is_ok());
+    }
+
+    #[test]
+    fn encodes_agent_id_with_framework_blowfish() {
+        assert_eq!(encode_agent_id(1).unwrap(), "u14XVG3HFaU");
+        assert_eq!(encode_agent_id(12345).unwrap(), "toW_ygI7fmg");
     }
 
  #[test]
