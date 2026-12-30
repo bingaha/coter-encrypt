@@ -123,7 +123,11 @@ pub fn normalize_config(mut config: HttpProxyConfig) -> Result<HttpProxyConfig, 
     Ok(config)
 }
 
-pub fn build_http_client(timeout: Duration, config: &HttpProxyConfig) -> Result<Client, String> {
+/// 按代理配置创建带超时与连接池参数的客户端构建器。
+fn create_http_client_builder(
+    timeout: Duration,
+    config: &HttpProxyConfig,
+) -> Result<reqwest::ClientBuilder, String> {
     // Disable idle connection reuse: a half-closed keep-alive socket can poison
     // the long-lived Client used by merge/pipeline monitors and cause cascading
     // "error sending request" failures until the process restarts.
@@ -143,7 +147,23 @@ pub fn build_http_client(timeout: Duration, config: &HttpProxyConfig) -> Result<
             builder = builder.proxy(proxy);
         }
     }
-    builder
+    Ok(builder)
+}
+
+/// 构建默认跟随重定向的 HTTP 客户端。
+pub fn build_http_client(timeout: Duration, config: &HttpProxyConfig) -> Result<Client, String> {
+    create_http_client_builder(timeout, config)?
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+}
+
+/// 构建不跟随 3xx 重定向的 HTTP 客户端，用于读取跳转响应头中的 Set-Cookie。
+pub fn build_no_redirect_http_client(
+    timeout: Duration,
+    config: &HttpProxyConfig,
+) -> Result<Client, String> {
+    create_http_client_builder(timeout, config)?
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }

@@ -18,9 +18,9 @@ use crate::http_client::{self, HttpProxyConfig};
 const CONFIG_FILE_NAME: &str = "yunsheng-auth.json";
 const WORK_ORIGIN: &str = "https://work.yunsheng.cn";
 const SSO_ORIGIN: &str = "https://sso.yunsheng.cn";
-const PREFLIGHT_URL: &str = "https://gateway.yunsheng.cn/uum/login/preflight";
-const LOGIN_URL: &str = "https://gateway.yunsheng.cn/uum/inner/login.json";
-const AUTO_LOGIN_URL: &str = "https://gateway.shebaotong.com/uum/inner/autoLogin.json";
+const PREFLIGHT_URL: &str = "https://gateway.yunsheng.cn/uum/api/login/preflight";
+const LOGIN_URL: &str = "https://gateway.yunsheng.cn/uum/api/inner/login.json";
+const AUTO_LOGIN_URL: &str = "https://gateway.shebaotong.com/uum/api/inner/autoLogin.json";
 pub const SHEBAOROBOT_URL: &str = "https://work.yunsheng.cn/shebaorobot/";
 
 pub const MISSING_COOKIES_ERROR: &str = "请先配置云生 Cookie（须包含 token_inner=...）";
@@ -695,17 +695,28 @@ async fn perform_sm2_login(account: &str, password: &str) -> Result<String, Stri
         .ok_or_else(|| "云生登录成功但未返回 token".to_string())?
         .to_string();
 
-    let mut auto_url = Url::parse(AUTO_LOGIN_URL).map_err(|e| format!("autoLogin URL 无效: {e}"))?;
-    auto_url.query_pairs_mut().append_pair("token", &token);
+    // 对齐 SSO 前端：autoLogin 为 GET 跳转，token 与 redirect_url 均通过查询参数传递。
+    let mut auto_url =
+        Url::parse(AUTO_LOGIN_URL).map_err(|e| format!("autoLogin URL 无效: {e}"))?;
+    auto_url
+        .query_pairs_mut()
+        .append_pair("token", &token)
+        .append_pair("redirect_url", SHEBAOROBOT_URL);
 
-    let auto_resp = client
-        .post(auto_url)
+    // autoLogin 返回 302 并携带 Set-Cookie，需关闭重定向跟随以便读取该响应头。
+    let auto_client =
+        http_client::build_no_redirect_http_client(Duration::from_secs(30), &proxy)?;
+    let auto_resp = auto_client
+        .get(auto_url)
         .header(header::ORIGIN, SSO_ORIGIN)
         .header(header::REFERER, format!("{SSO_ORIGIN}/"))
-        .header(header::CONTENT_LENGTH, "0")
         .send()
         .await
         .map_err(|e| format!("云生 autoLogin 请求失败: {e}"))?;
+    let auto_status = auto_resp.status().as_u16();
+    if !(200..400).contains(&auto_status) {
+        return Err(format!("云生 autoLogin 失败 ({auto_status})"));
+    }
     let set_cookies = collect_set_cookie_headers(&auto_resp);
     let _auto_body = auto_resp.text().await.unwrap_or_default();
 
